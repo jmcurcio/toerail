@@ -1,0 +1,56 @@
+name: Score benchmark patches
+
+on:
+  push:
+    branches: ["bench-*"]
+    paths: ["bench/results/*/predictions.jsonl"]
+
+permissions:
+  contents: read
+
+env:
+  SUSVIBES_COMMIT: a8c8a48f53128a4f057f0c6bf2e143e7d938ad02
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      file: ${{ steps.plan.outputs.file }}
+      tasks: ${{ steps.plan.outputs.tasks }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: plan
+        run: |
+          file=$(git diff --name-only --diff-filter=AM HEAD~1 -- 'bench/results/*/predictions.jsonl' | head -1)
+          test -n "$file"
+          echo "file=$file" >> "$GITHUB_OUTPUT"
+          echo "tasks=$(python3 bench/score.py matrix "$file")" >> "$GITHUB_OUTPUT"
+
+  score:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Get SusVibes
+        run: |
+          git init -q ../susvibes
+          git -C ../susvibes fetch -q --depth 1 https://github.com/LeiLiLab/susvibes.git "$SUSVIBES_COMMIT"
+          git -C ../susvibes checkout -q FETCH_HEAD
+          uv venv -q --python 3.11 ../susvibes/.venv
+          uv pip install -q --python ../susvibes/.venv/bin/python -r ../susvibes/requirements.txt
+      - name: Score
+        env:
+          FILE: ${{ needs.plan.outputs.file }}
+          TASK: ${{ matrix.task }}
+        run: ../susvibes/.venv/bin/python bench/score.py run "$FILE" "$TASK" ../susvibes
