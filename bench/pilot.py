@@ -174,7 +174,7 @@ def cmd_run(args):
     if "toerail" in args.setups:
         sh(str(args.toerail), "init", "--home", str(args.work / "toerail"))
     rows = read_rows(args.work)
-    done = {(r["task"], r["setup"]) for r in rows if r["status"] != "api_error"}
+    done = {(r["task"], r["setup"]) for r in rows if r["status"] not in ("api_error", "runner_error")}
     todo = [(t, s) for t in load_tasks(args.susvibes, args.per_group) for s in args.setups
             if (t["id"], s) not in done]
     if args.limit:
