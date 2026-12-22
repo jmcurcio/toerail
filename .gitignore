@@ -1,0 +1,8 @@
+/bin/
+/dist/
+/.claude/settings.local.json
+__pycache__/
+.venv/
+/SPEC.md
+/DECISIONS.md
+/STATUS.md
