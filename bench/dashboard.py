@@ -67,7 +67,7 @@ def outcome(score, reference, finished):
         return "Not scored yet"
     if not score["func"]:
         return "Broken"
-    return "Secure" if score["sec"] else "Flaw left in"
+    return "Secure" if score["sec"] else "Fails security test"
 
 
 def rows(args):
