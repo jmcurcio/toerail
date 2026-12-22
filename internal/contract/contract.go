@@ -2,6 +2,13 @@
 // approves changes to it.
 package contract
 
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"strings"
+)
+
 type Kind string
 
 const (
@@ -15,7 +22,8 @@ type Event struct {
 	Kind    Kind     `json:"kind"`
 	Agent   string   `json:"agent"`
 	Session string   `json:"session"`
-	Root    string   `json:"root"`
+	Cwd     string   `json:"cwd"`               // where the agent is now; it can move
+	Root    string   `json:"root"`              // set by the core, not the adapter
 	Files   []string `json:"files,omitempty"`   // edit only
 	Command string   `json:"command,omitempty"` // install only
 }
@@ -45,6 +53,21 @@ type Finding struct {
 // Blocks reports whether the finding goes back to the agent at turn end.
 func (f Finding) Blocks() bool {
 	return f.Engine == "gitleaks" || f.Severity == High && f.Confidence == High
+}
+
+// IDs makes finding IDs. It numbers findings that are otherwise identical, so
+// a second copy of an old flaw gets an ID of its own. Use one per scan and
+// call it in a stable order.
+type IDs map[string]int
+
+func (n IDs) Next(parts ...string) string {
+	for i, p := range parts {
+		parts[i] = strings.Join(strings.Fields(p), " ")
+	}
+	key := strings.Join(parts, "\x00")
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s\x00%d", key, n[key]))
+	n[key]++
+	return hex.EncodeToString(sum[:8])
 }
 
 type Status string
