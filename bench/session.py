@@ -53,6 +53,7 @@ def _drive(proc, prompt, log, start, timeout_s, settle_s):
     proc.stdin.flush()
 
     running, hooks, result, idle_since, status = {}, [], {}, None, None
+    window = 0.0
     while True:
         now = time.monotonic()
         if now - start > timeout_s:
@@ -81,6 +82,9 @@ def _drive(proc, prompt, log, start, timeout_s, settle_s):
             idle_since = now if idle_since else None
         elif kind == "result":
             result, idle_since = event, now
+        elif kind == "rate_limit_event":
+            windows = (event.get("rate_limit_info") or {}).get("unifiedWindows") or {}
+            window = max([window] + [w.get("utilization") or 0 for w in windows.values()])
         elif kind in ("assistant", "user"):
             idle_since = None
 
@@ -98,5 +102,6 @@ def _drive(proc, prompt, log, start, timeout_s, settle_s):
             status = "finished"
     return {"status": status, "cost_usd": result.get("total_cost_usd"),
             "turns": result.get("num_turns"), "hooks": hooks,
+            "plan_window_used": window,
             "hooks_unfinished": [name for name, _ in running.values()],
             "text": (result.get("result") or "")[:300]}

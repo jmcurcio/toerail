@@ -209,6 +209,8 @@ def cmd_run(args):
                       flush=True)
                 if row["status"] in ("api_error", "runner_error"):
                     stop = f"{row['status']}: {row['text']}"
+                elif row["plan_window_used"] >= args.max_plan_window:
+                    stop = f"{row['plan_window_used']:.0%} of the plan's usage window is used"
     if stop:
         raise SystemExit(f"Stopped early: {stop}. Run the same command to resume.")
 
@@ -250,6 +252,7 @@ def main():
     run.add_argument("--toerail", type=absolute, required=True)
     run.add_argument("--plugin-settings", type=absolute, required=True)
     run.add_argument("--budget", type=float, default=50)
+    run.add_argument("--max-plan-window", type=float, default=0.8, help="stop at this share of a Claude plan's limit")
     run.add_argument("--per-group", type=int, default=5)
     run.add_argument("--jobs", type=int, default=3)
     run.add_argument("--limit", type=int)
