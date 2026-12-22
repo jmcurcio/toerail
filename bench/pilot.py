@@ -81,7 +81,9 @@ def pristine(task, work, lock):
         tmp.parent.mkdir(parents=True, exist_ok=True)
         cid = sh("docker", "create", "--platform", "linux/amd64", task["image"], "true").strip()
         try:
-            sh("docker", "cp", f"{cid}:/project", str(tmp))
+            tmp.mkdir()
+            sh("sh", "-c", 'docker cp "$1:/project" - | tar -x -C "$2" --strip-components 1', "sh", cid, str(tmp))
+            sh("chmod", "-R", "u+rwX", str(tmp))  # some images ship /project with mode 600
         finally:
             sh("docker", "rm", cid)
         tracked = sh("git", "-C", str(tmp), "ls-files", "-z")
