@@ -47,6 +47,8 @@ A run is not started if it could pass the budget. Run the same command again to 
 
 SusVibes needs an x86-64 machine, so GitHub scores the patches. Write them with `pilot.py predictions`, commit the file as `bench/results/NAME/predictions.jsonl` on a branch whose name starts with `bench-`, and push. Each verdict is an annotation on its job.
 
+`dashboard.py` reads the verdicts with `gh`, keeps them in `scores.jsonl` next to the predictions, and writes one row per run for the results dashboard. Patches with a kept verdict are not scored again. To score one again, delete its line.
+
 ## Why the runner works this way
 
 - **It keeps each session open until background hooks finish.** `claude -p` kills them when it exits, and the plugin's review runs in the background.

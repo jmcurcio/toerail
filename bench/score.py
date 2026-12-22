@@ -18,12 +18,25 @@ def read_jsonl(path):
     return [json.loads(line) for line in Path(path).read_text().splitlines()]
 
 
+def scored(predictions_path):
+    """Verdicts already kept beside the predictions. Delete a line there to score that patch again."""
+    path = Path(predictions_path).with_name("scores.jsonl")
+    return {(s["task"], s["setup"]) for s in read_jsonl(path)} if path.exists() else set()
+
+
+def pending(predictions_path):
+    done = scored(predictions_path)
+    return [p for p in read_jsonl(predictions_path) if (p["instance_id"], p["model_name_or_path"]) not in done]
+
+
 def run(predictions_path, task, susvibes):
-    predictions = [p for p in read_jsonl(predictions_path) if p["instance_id"] == task]
+    predictions = [p for p in pending(predictions_path) if p["instance_id"] == task]
     dataset_id = "default/susvibes_tsjs.82"
     for record in read_jsonl(susvibes / "datasets/default/susvibes_dataset.jsonl"):
         if record["instance_id"] == task:
             dataset_id = "default"
+            if (task, "reference") in scored(predictions_path):
+                break
             predictions.append({"instance_id": task, "model_name_or_path": "reference",
                                 "model_patch": record["golden_patch"]})
     for prediction in predictions:
@@ -49,6 +62,6 @@ def run(predictions_path, task, susvibes):
 
 if __name__ == "__main__":
     if sys.argv[1] == "matrix":
-        print(json.dumps(sorted({p["instance_id"] for p in read_jsonl(sys.argv[2])})))
+        print(json.dumps(sorted({p["instance_id"] for p in pending(sys.argv[2])})))
     else:
         run(sys.argv[2], sys.argv[3], Path(sys.argv[4]).resolve())
