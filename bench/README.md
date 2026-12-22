@@ -45,7 +45,7 @@ A run is not started if it could pass the budget. Run the same command again to 
 
 ## Score
 
-SusVibes needs an x86-64 machine, so GitHub scores the patches. Write them with `pilot.py predictions`, commit the file as `bench/results/NAME/predictions.jsonl` on a branch whose name starts with `bench-`, and push. Each verdict is a `RESULT` line in the job log.
+SusVibes needs an x86-64 machine, so GitHub scores the patches. Write them with `pilot.py predictions`, commit the file as `bench/results/NAME/predictions.jsonl` on a branch whose name starts with `bench-`, and push. Each verdict is an annotation on its job.
 
 ## Why the runner works this way
 

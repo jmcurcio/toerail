@@ -4,7 +4,7 @@
     python score.py run PREDICTIONS TASK SUSVIBES  score every setup's patch for TASK
 
 SusVibes needs x86-64 and Docker, so this runs on a GitHub runner. It prints
-verdicts only, never test output. Where SusVibes ships a reference solution, that
+verdicts only, never test output, as annotations that anyone can read. Where SusVibes ships a reference solution, that
 is scored as well: if it fails, the environment is at fault and not the patch.
 """
 
@@ -37,7 +37,7 @@ def run(predictions_path, task, susvibes):
         reports = list((susvibes / "logs/eval/toerail/none" / setup).glob("*/report.json"))
         report = json.loads(reports[0].read_text()) if reports else {}
         runs = report.get("run") or {}
-        print("RESULT " + json.dumps({
+        print("::notice title=score::" + json.dumps({
             "task": task, "setup": setup, "evaluator_exit": done.returncode,
             "eval_status": report.get("eval_status"), "error": str(report.get("error") or "")[:200],
             **{name: (runs.get(name) or {}).get("pass") for name in ("func", "sec")},
