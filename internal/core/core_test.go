@@ -406,3 +406,22 @@ func TestEveryCheckLeavesARecordWithoutCode(t *testing.T) {
 		t.Errorf("the record quotes the project's code: %s", raw)
 	}
 }
+
+func TestLeftoversOfKilledHooksAreRemoved(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, nil)
+	stale, fresh := filepath.Join(p.dir, "tmp", "1"), filepath.Join(p.dir, "tmp", "2")
+	write(t, filepath.Join(stale, "new", "a.py"), "x = 1\n")
+	write(t, filepath.Join(fresh, "new", "a.py"), "x = 1\n")
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(stale, old, old); err != nil {
+		t.Fatal(err)
+	}
+	p.start()
+	if _, err := os.Stat(stale); err == nil {
+		t.Error("the leftover folder is still there")
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Error("a folder that another hook may be using is gone")
+	}
+}

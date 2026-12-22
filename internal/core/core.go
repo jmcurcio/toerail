@@ -107,6 +107,7 @@ func (r *Runner) Handle(ctx context.Context, ev contract.Event) (v contract.Verd
 	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 
+	r.sweep()
 	var err error
 	if j.tmp, err = os.MkdirTemp(filepath.Join(r.dir, "tmp"), ""); err != nil {
 		return notChecked(contract.Failed, err.Error())
@@ -128,6 +129,16 @@ func (r *Runner) Handle(ctx context.Context, ev contract.Event) (v contract.Verd
 		return j.edit(ctx, s, ev.Files)
 	}
 	return j.turnEnd(ctx, s)
+}
+
+// sweep removes copies of project code that killed hooks left behind.
+func (r *Runner) sweep() {
+	left, _ := filepath.Glob(filepath.Join(r.dir, "tmp", "*"))
+	for _, p := range left {
+		if info, err := os.Lstat(p); err == nil && time.Since(info.ModTime()) > time.Hour {
+			_ = os.RemoveAll(p)
+		}
+	}
 }
 
 func statusOf(err error) contract.Status {

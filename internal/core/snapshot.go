@@ -45,8 +45,13 @@ func (s shadow) git(ctx context.Context, stdin []byte, args ...string) ([]byte, 
 	return out, nil
 }
 
-// init makes the repository, or repairs one that a killed hook left half made.
+// init makes the repository if it is not there yet.
 func (s shadow) init(ctx context.Context) error {
+	// git makes this folder last, so a repository that a killed hook left
+	// half made is made again.
+	if _, err := os.Stat(filepath.Join(s.dir, "objects", "info")); err == nil {
+		return nil
+	}
 	if err := os.MkdirAll(filepath.Join(s.dir, "info"), 0o700); err != nil {
 		return err
 	}
