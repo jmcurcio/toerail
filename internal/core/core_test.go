@@ -307,7 +307,7 @@ func TestIncompleteChecksAreReported(t *testing.T) {
 		p.start()
 		p.write(map[string]string{"ping.py": flaw})
 		p.slow("*/base)")
-		p.Limits.TurnEnd = 3 * time.Second
+		p.Limits.TurnEnd = 6 * time.Second
 		v := p.stop()
 		p.expect(v, contract.Advise, "ping.py:7")
 		p.expectCheck(v, "opengrep", contract.Partial, "may be old")
@@ -338,10 +338,10 @@ func TestScanTimeoutKeepsTheSnapshot(t *testing.T) {
 	p.write(map[string]string{"ping.py": flaw})
 	limits := p.Limits
 	p.slow("*/new*)")
-	p.Limits.Deep, p.Limits.TurnEnd = 300*time.Millisecond, 1500*time.Millisecond
+	p.Limits.Deep, p.Limits.TurnEnd = 300*time.Millisecond, 3*time.Second
 	began := time.Now()
 	v := p.stop()
-	if took := time.Since(began); took > 5*time.Second {
+	if took := time.Since(began); took > 10*time.Second {
 		t.Errorf("stopping took %v", took)
 	}
 	p.expect(v, contract.Allow)

@@ -69,6 +69,11 @@ func initialize(dir string) error {
 	if err := fetch(release+build.file, build.sha256, core.OpengrepPath(dir)); err != nil {
 		return err
 	}
+	// macOS checks a new program the first time it runs, which would use up
+	// the first edit check's time.
+	if err := exec.Command(core.OpengrepPath(dir), "--version").Run(); err != nil {
+		return fmt.Errorf("Opengrep does not run here: %w", err)
+	}
 	if err := writeJSON(core.ConfigPath(dir), core.Config{Git: git, Claude: claude, Model: "sonnet", Home: me.HomeDir, User: me.Username}); err != nil {
 		return err
 	}
