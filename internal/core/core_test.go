@@ -185,6 +185,14 @@ func TestOnlyNewFlawsAreReported(t *testing.T) {
 	p.expect(p.stop(), contract.Block, "both.py:15")
 }
 
+func TestSwappingOneFlawForAnotherIsReported(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, map[string]string{"ping.py": flaw})
+	p.start()
+	p.write(map[string]string{"ping.py": strings.Replace(flaw, `os.system("ping " + request.args["host"])`, `os.popen("dig " + request.args["name"])`, 1)})
+	p.expect(p.stop(), contract.Block, "ping.py:7")
+}
+
 func TestFlawFromAnInterruptedTurnIsFoundAfterTheNext(t *testing.T) {
 	t.Parallel()
 	p := newProject(t, nil)
