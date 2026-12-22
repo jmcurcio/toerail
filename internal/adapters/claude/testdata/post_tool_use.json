@@ -1,0 +1,47 @@
+{
+  "session_id": "00000000-0000-4000-8000-000000000001",
+  "transcript_path": "/home/dev/.claude/projects/project/00000000-0000-4000-8000-000000000001.jsonl",
+  "cwd": "/home/dev/project",
+  "prompt_id": "00000000-0000-4000-8000-000000000003",
+  "permission_mode": "acceptEdits",
+  "effort": {
+    "level": "medium"
+  },
+  "model": "claude-haiku-5-5",
+  "context_window": {
+    "context_window_size": 1000000
+  },
+  "hook_event_name": "PostToolUse",
+  "tool_name": "Edit",
+  "tool_input": {
+    "file_path": "/home/dev/project/app/routes.py",
+    "old_string": "from flask import jsonify\n",
+    "new_string": "from flask import jsonify, request\n",
+    "replace_all": false
+  },
+  "tool_response": {
+    "filePath": "/home/dev/project/app/routes.py",
+    "oldString": "from flask import jsonify\n",
+    "newString": "from flask import jsonify, request\n",
+    "originalFile": "from flask import jsonify\n\nfrom app import app\nfrom app.service import list_users\n\n\n@app.get(\"/users/recent\")\ndef recent_users():\n    return jsonify(list_users(sort=\"id\", limit=10))\n",
+    "structuredPatch": [
+      {
+        "oldStart": 1,
+        "oldLines": 4,
+        "newStart": 1,
+        "newLines": 4,
+        "lines": [
+          "-from flask import jsonify",
+          "+from flask import jsonify, request",
+          " ",
+          " from app import app",
+          " from app.service import list_users"
+        ]
+      }
+    ],
+    "userModified": false,
+    "replaceAll": false
+  },
+  "tool_use_id": "toolu_00000000000000000000",
+  "duration_ms": 2
+}

@@ -1,0 +1,160 @@
+package core
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/jmcurcio/toerail/internal/proc"
+)
+
+// shadow is a git repository of our own that takes pictures of a project. From
+// the project's own .git it reads one list of file names and writes nothing.
+type shadow struct {
+	bin   string
+	env   []string
+	dir   string
+	root  string
+	index string
+}
+
+// tree maps each path in a snapshot to its file.
+type tree map[string]blob
+
+type blob struct{ mode, id string }
+
+func (b blob) regular() bool { return b.mode == "100644" || b.mode == "100755" }
+
+func (s shadow) git(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
+	env := append([]string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_INDEX_FILE=" + s.index}, s.env...)
+	argv := append([]string{s.bin, "--git-dir=" + s.dir, "--work-tree=" + s.root, "--literal-pathspecs"}, args...)
+	out, err := proc.Run(ctx, env, s.root, stdin, argv...)
+	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
+		line, _, _ := strings.Cut(string(exit.Stderr), "\n")
+		return out, fmt.Errorf("git %s: %w: %.200s", args[0], err, line)
+	}
+	if err != nil {
+		return out, fmt.Errorf("git %s: %w", args[0], err)
+	}
+	return out, nil
+}
+
+// init makes the repository if it is not there yet.
+func (s shadow) init(ctx context.Context) error {
+	// git makes this folder last, so a repository that a killed hook left
+	// half made is made again.
+	if _, err := os.Stat(filepath.Join(s.dir, "objects", "info")); err == nil {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Join(s.dir, "info"), 0o700); err != nil {
+		return err
+	}
+	// These win over the project's .gitattributes, which could otherwise hide
+	// a file from the reviewer (*.py -diff) or run a filter on it.
+	attributes := "* !diff !filter !eol !ident !working-tree-encoding -text\n"
+	if err := os.WriteFile(filepath.Join(s.dir, "info", "attributes"), []byte(attributes), 0o600); err != nil {
+		return err
+	}
+	_, err := s.git(ctx, nil, "init", "--quiet", "--template=")
+	return err
+}
+
+// snapshot stores the project's files and returns the tree. gap says which
+// files it had to leave out.
+func (s shadow) snapshot(ctx context.Context) (id, gap string, err error) {
+	// A killed hook leaves the lock behind. Claude Code runs a session's
+	// prompt and stop hooks one at a time, so nobody else holds it.
+	_ = os.Remove(s.index + ".lock")
+	if _, err := s.git(ctx, nil, "add", "-A", "--ignore-errors"); err != nil {
+		exit, ok := errors.AsType[*exec.ExitError](err)
+		if !ok || exit.ExitCode() != 1 {
+			return "", "", err
+		}
+		gap = "some files could not be read"
+	}
+	if err := s.addHidden(ctx); err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		gap = strings.TrimPrefix(gap+"; files that are committed but also in .gitignore were not all read", "; ")
+	}
+	out, err := s.git(ctx, nil, "write-tree")
+	return strings.TrimSpace(string(out)), gap, err
+}
+
+// addHidden adds the files that the project commits although .gitignore names
+// them. Without this a hostile project could keep any file out of sight.
+func (s shadow) addHidden(ctx context.Context) error {
+	if _, err := os.Lstat(filepath.Join(s.root, ".git")); err != nil {
+		return nil
+	}
+	env := append([]string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_OPTIONAL_LOCKS=0"}, s.env...)
+	names, err := proc.Run(ctx, env, s.root, nil, s.bin, "-c", "core.fsmonitor=false",
+		"ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	_, err = s.git(ctx, names, "update-index", "--add", "--remove", "-z", "--stdin")
+	return err
+}
+
+func (s shadow) has(ctx context.Context, id string) bool {
+	_, err := s.git(ctx, nil, "cat-file", "-e", id)
+	return err == nil
+}
+
+func (s shadow) list(ctx context.Context, id string) (tree, error) {
+	out, err := s.git(ctx, nil, "ls-tree", "-r", "-z", id)
+	if err != nil {
+		return nil, err
+	}
+	t := tree{}
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(out), "\x00"), "\x00") {
+		meta, path, ok := strings.Cut(line, "\t")
+		if f := strings.Fields(meta); ok && len(f) == 3 {
+			t[path] = blob{mode: f[0], id: f[2]}
+		}
+	}
+	return t, nil
+}
+
+// read returns the content of each path in t. Paths that t lacks, links and
+// nested repositories are left out.
+func (s shadow) read(ctx context.Context, t tree, paths []string) (map[string][]byte, error) {
+	var ask bytes.Buffer
+	var want []string
+	for _, p := range paths {
+		if t[p].regular() {
+			want = append(want, p)
+			ask.WriteString(t[p].id + "\n")
+		}
+	}
+	files := map[string][]byte{}
+	if len(want) == 0 {
+		return files, nil
+	}
+	out, err := s.git(ctx, ask.Bytes(), "cat-file", "--batch")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range want {
+		header, rest, _ := bytes.Cut(out, []byte("\n"))
+		var id, kind string
+		var size int
+		if _, err := fmt.Sscan(string(header), &id, &kind, &size); err != nil || size >= len(rest) {
+			return nil, fmt.Errorf("git cat-file: cannot read %s", p)
+		}
+		files[p], out = rest[:size], rest[size+1:]
+	}
+	return files, nil
+}
+
+func (s shadow) diff(ctx context.Context, from, to, path string) (string, error) {
+	out, err := s.git(ctx, nil, "diff-tree", "-p", "--no-renames", from, to, "--", path)
+	return string(out), err
+}
