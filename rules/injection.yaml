@@ -1,0 +1,327 @@
+rules:
+  - id: python-command-injection
+    languages: [python]
+    severity: ERROR
+    message: Data from an HTTP request reaches a shell command, so a caller can run any command. Pass an argument list without a shell, or check the value against a fixed list of allowed values.
+    metadata: {cwe: CWE-78, severity: high, confidence: high}
+    mode: taint
+    options: {interfile: true}
+    pattern-sources: &python-sources
+      - patterns:
+          - pattern-either:
+              - pattern: request.$ATTR
+              - pattern: flask.request.$ATTR
+              - pattern: self.request.$ATTR
+          - metavariable-regex:
+              metavariable: $ATTR
+              # Flask, then Django and Django REST framework, then Starlette.
+              regex: ^(args|form|values|json|get_json|data|get_data|files|view_args|query_string|cookies|headers|url|full_path|GET|POST|FILES|COOKIES|META|body|query_params|path_params)$
+      - pattern: self.kwargs
+      # Path and query parameters that FastAPI and Flask hand to the function.
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern: |
+                      @$APP.$METHOD($ROUTE, ...)
+                      def $F(..., $ARG, ...): ...
+                  - pattern-not: |
+                      @$APP.$METHOD($ROUTE, ...)
+                      def $F(..., $ARG: $T, ...): ...
+                  - pattern-not: |
+                      @$APP.$METHOD($ROUTE, ...)
+                      def $F(..., $ARG: $T = $D, ...): ...
+              - patterns:
+                  - pattern-either:
+                      - pattern: |
+                          @$APP.$METHOD($ROUTE, ...)
+                          def $F(..., $ARG: $T, ...): ...
+                      - pattern: |
+                          @$APP.$METHOD($ROUTE, ...)
+                          def $F(..., $ARG: $T = $D, ...): ...
+                  - pattern-not: |
+                      @$APP.$METHOD($ROUTE, ...)
+                      def $F(..., $ARG: $T = Depends(...), ...): ...
+                  # Numbers cannot carry an injection; the others are injected objects.
+                  - metavariable-regex:
+                      metavariable: $T
+                      regex: ^(?!(int|float|bool|Decimal|date|datetime|UUID|uuid\.UUID|Request|Response|WebSocket|BackgroundTasks|\w*Session|\w*Connection|\w*Dep)\b|.*Depends\()
+          - metavariable-regex:
+              metavariable: $METHOD
+              regex: ^(route|get|post|put|patch|delete|websocket)$
+          - metavariable-regex:
+              metavariable: $ROUTE
+              regex: ^(?!.*<(int|float|uuid):)
+          - focus-metavariable: $ARG
+    pattern-sanitizers:
+      - pattern: shlex.quote(...)
+      - &python-not-text
+        pattern-either:
+          - pattern: int(...)
+          - pattern: float(...)
+          - pattern: len(...)
+          - pattern: uuid.UUID(...)
+      # Bound values are safe, and so are the rows a query returns for them.
+      - &python-bound
+        patterns:
+          - pattern-either:
+              - pattern: $DB.execute($SQL, $VALUES, ...)
+              - pattern: $DB.executemany($SQL, $VALUES, ...)
+              - pattern: $DB.fetch($SQL, ..., $VALUES, ...)
+              - pattern: $DB.fetchrow($SQL, ..., $VALUES, ...)
+              - pattern: $DB.fetchval($SQL, ..., $VALUES, ...)
+          - focus-metavariable: $VALUES
+      # A lookup yields one of the table's own values, whatever the key.
+      - &python-lookup
+        patterns:
+          - pattern-either:
+              - pattern: $TABLE[$X]
+              - pattern: $TABLE.get($X, ...)
+          - focus-metavariable: $X
+      - &python-if-allowed
+        patterns:
+          - pattern-either:
+              - pattern-inside: |
+                  if $X in $ALLOWED:
+                      ...
+              - pattern-inside: $X if $X in $ALLOWED else $OTHER
+          - pattern: $X
+      - &python-unless-allowed
+        by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: |
+                  if $X not in $ALLOWED:
+                      ...
+                      return ...
+              - pattern: |
+                  if $X not in $ALLOWED:
+                      ...
+                      raise ...
+              - pattern: |
+                  if $X not in $ALLOWED:
+                      ...
+                      abort(...)
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: os.system($CMD)
+              - pattern: os.popen($CMD, ...)
+              - pattern: subprocess.getoutput($CMD, ...)
+              - pattern: subprocess.getstatusoutput($CMD, ...)
+              - pattern: asyncio.create_subprocess_shell($CMD, ...)
+              - pattern: $SSH.exec_command($CMD, ...)
+              - patterns:
+                  - pattern-either:
+                      - pattern: subprocess.$RUN($CMD, ..., shell=True, ...)
+                      - pattern: subprocess.$RUN([$SHELL, "-c", $CMD, ...], ...)
+                  - metavariable-regex:
+                      metavariable: $RUN
+                      regex: ^(run|call|check_call|check_output|Popen)$
+          - focus-metavariable: $CMD
+
+  - id: python-sql-injection
+    languages: [python]
+    severity: ERROR
+    message: Data from an HTTP request becomes part of an SQL statement, so a caller can change the query. Keep the statement constant and pass the value as a bound parameter, or check a column or table name against a fixed list.
+    metadata: {cwe: CWE-89, severity: high, confidence: high}
+    mode: taint
+    options: {interfile: true}
+    pattern-sources: *python-sources
+    pattern-sanitizers:
+      - *python-not-text
+      - *python-bound
+      - *python-lookup
+      - *python-if-allowed
+      - *python-unless-allowed
+      # psycopg quotes these itself.
+      - pattern: sql.Identifier(...)
+      - pattern: sql.Literal(...)
+      # SQLAlchemy binds the values given to these.
+      - pattern: $STMT.where($A, ...)
+      - pattern: $STMT.filter($A, ...)
+      - pattern: $STMT.filter_by(...)
+      - pattern: $STMT.values($A, ...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $DB.execute($SQL, ...)
+              - pattern: $DB.executemany($SQL, ...)
+              - pattern: $DB.executescript($SQL, ...)
+              - pattern: $DB.fetch($SQL, ...)
+              - pattern: $DB.fetchrow($SQL, ...)
+              - pattern: $DB.fetchval($SQL, ...)
+          # Many other objects have an execute method.
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?is)c$|.*(cur|conn|db|database|session|engine|pool|transaction)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern-either:
+              - pattern: sqlalchemy.text($SQL)
+              - pattern: $MODEL.objects.raw($SQL, ...)
+              - pattern: django.db.models.expressions.RawSQL($SQL, ...)
+              - pattern: $QUERY.extra(..., where=[..., $SQL, ...], ...)
+          - focus-metavariable: $SQL
+
+  - id: javascript-command-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from an HTTP request reaches a shell command, so a caller can run any command. Use execFile or spawn with an argument list and no shell, or check the value against a fixed list of allowed values.
+    metadata: {cwe: CWE-78, severity: high, confidence: high}
+    mode: taint
+    options: {interfile: true}
+    pattern-sources: &javascript-sources
+      - patterns:
+          - pattern-either:
+              - pattern: $REQ.$ATTR
+              - patterns:
+                  - pattern: "const {..., $ATTR, ...} = $REQ;"
+                  - focus-metavariable: $ATTR
+          - metavariable-regex:
+              metavariable: $REQ
+              regex: ^(req|request|ctx\.request|ctx\.req)$
+          - metavariable-regex:
+              metavariable: $ATTR
+              # Express, then the web Request that Next.js route handlers get.
+              regex: ^(query|params|body|headers|cookies|url|originalUrl|json|formData|text|nextUrl)$
+      - patterns:
+          - pattern: "$APP.$METHOD($ROUTE, ..., ({..., $ATTR, ...}, ...) => {...})"
+          - metavariable-regex:
+              metavariable: $ATTR
+              regex: ^(query|params|body|headers|cookies)$
+          - focus-metavariable: $ATTR
+      # Next.js passes path parameters as the second argument.
+      - patterns:
+          - pattern-either:
+              - pattern: "export async function $HTTP($R, {..., $PARAMS, ...}) { ... }"
+              - pattern: "export async function $HTTP($R, $PARAMS) { ... }"
+          - metavariable-regex:
+              metavariable: $HTTP
+              regex: ^(GET|POST|PUT|PATCH|DELETE)$
+          - focus-metavariable: $PARAMS
+    pattern-sanitizers:
+      - pattern: quote(...)
+      - pattern: $SHELL.quote(...)
+      - &javascript-not-text
+        pattern-either:
+          - pattern: Number(...)
+          - pattern: parseInt(...)
+          - pattern: parseFloat(...)
+          - pattern: $LIST.length
+          # One placeholder per item, without the item.
+          - pattern: $LIST.map(() => ...)
+          - pattern: $LIST.map((_, $INDEX) => ...)
+      # Bound values are safe, and so are the rows a query returns for them.
+      - &javascript-bound
+        patterns:
+          - pattern-either:
+              - pattern: $DB.query($SQL, $VALUES, ...)
+              - pattern: $DB.execute($SQL, $VALUES, ...)
+              - pattern: "$DB.query({..., values: $VALUES, ...}, ...)"
+              - pattern: "$DB.execute({..., args: $VALUES, ...}, ...)"
+          - focus-metavariable: $VALUES
+      # A lookup yields one of the table's own values, whatever the key.
+      - &javascript-lookup
+        patterns:
+          - pattern-either:
+              - pattern: $TABLE[$X]
+              - pattern: $TABLE.get($X)
+          - focus-metavariable: $X
+      - &javascript-if-allowed
+        patterns:
+          - pattern-either:
+              - pattern-inside: if ($ALLOWED.includes($X)) { ... }
+              - pattern-inside: if ($ALLOWED.has($X)) { ... }
+              - pattern-inside: "$ALLOWED.includes($X) ? $X : $OTHER"
+              - pattern-inside: "$ALLOWED.has($X) ? $X : $OTHER"
+          - pattern: $X
+      - &javascript-unless-allowed
+        by-side-effect: true
+        patterns:
+          - pattern-either:
+              - pattern: if (!$ALLOWED.includes($X)) { ... return ...; }
+              - pattern: if (!$ALLOWED.includes($X)) { ... throw ...; }
+              - pattern: if (!$ALLOWED.has($X)) { ... return ...; }
+              - pattern: if (!$ALLOWED.has($X)) { ... throw ...; }
+          - focus-metavariable: $X
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - pattern: $EXEC($CMD, ...)
+              - patterns:
+                  - pattern: $CP.$EXEC($CMD, ...)
+                  - metavariable-regex:
+                      metavariable: $CP
+                      regex: ^(child_process|childProcess|cp|require\(.(node:)?child_process.\))$
+          - metavariable-regex:
+              metavariable: $EXEC
+              regex: ^(exec|execSync|execAsync|execPromise)$
+          - focus-metavariable: $CMD
+      - patterns:
+          - pattern-either:
+              - pattern: "$SPAWN($CMD, {..., shell: $SH, ...}, ...)"
+              - pattern: "$SPAWN($CMD, $ARGS, {..., shell: $SH, ...}, ...)"
+              - pattern: "$CP.$SPAWN($CMD, {..., shell: $SH, ...}, ...)"
+              - pattern: "$CP.$SPAWN($CMD, $ARGS, {..., shell: $SH, ...}, ...)"
+          - metavariable-regex:
+              metavariable: $SPAWN
+              regex: ^(spawn|spawnSync|execFile|execFileSync)$
+          - metavariable-regex:
+              metavariable: $SH
+              regex: ^(?!false$)
+          - focus-metavariable: [$CMD, $ARGS]
+      - patterns:
+          - pattern-either:
+              - pattern: '$SPAWN($SHELL, ["-c", $CMD, ...], ...)'
+              - pattern: '$CP.$SPAWN($SHELL, ["-c", $CMD, ...], ...)'
+          - metavariable-regex:
+              metavariable: $SPAWN
+              regex: ^(spawn|spawnSync|execFile|execFileSync)$
+          - focus-metavariable: $CMD
+
+  - id: javascript-sql-injection
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: Data from an HTTP request becomes part of an SQL statement, so a caller can change the query. Keep the statement constant and pass the value as a bound parameter, or check a column or table name against a fixed list.
+    metadata: {cwe: CWE-89, severity: high, confidence: high}
+    mode: taint
+    options: {interfile: true}
+    pattern-sources: *javascript-sources
+    pattern-sanitizers:
+      - *javascript-not-text
+      - *javascript-bound
+      - *javascript-lookup
+      - *javascript-if-allowed
+      - *javascript-unless-allowed
+      # Tagged templates bind their values.
+      - pattern: sql`...`
+      - pattern: $DB.escape(...)
+      - pattern: $DB.escapeId(...)
+      - pattern: $DB.escapeLiteral(...)
+      - pattern: $DB.escapeIdentifier(...)
+    pattern-sinks:
+      - patterns:
+          - pattern-either:
+              - patterns:
+                  - pattern-either:
+                      - pattern: $DB.query($SQL, ...)
+                      - pattern: $DB.execute($SQL, ...)
+                      - pattern: $DB.raw($SQL, ...)
+                  # In the object form only the text is SQL; the values are bound.
+                  - pattern-not: "$DB.query({...}, ...)"
+                  - pattern-not: "$DB.execute({...}, ...)"
+              - pattern: "$DB.query({..., text: $SQL, ...}, ...)"
+              - pattern: "$DB.query({..., sql: $SQL, ...}, ...)"
+              - pattern: "$DB.execute({..., sql: $SQL, ...}, ...)"
+          - metavariable-regex:
+              metavariable: $DB
+              regex: (?is).*(client|conn|db|database|pool|pg|sql|knex|sequelize|queryrunner|manager|datasource|tx|trx|transaction)
+          - focus-metavariable: $SQL
+      - patterns:
+          - pattern-either:
+              - pattern: $PRISMA.$queryRawUnsafe($SQL, ...)
+              - pattern: $PRISMA.$executeRawUnsafe($SQL, ...)
+              - pattern: sql.raw($SQL)
+              - pattern: $DB.prepare($SQL)
+          - focus-metavariable: $SQL
