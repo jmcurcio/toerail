@@ -145,3 +145,16 @@ func TestEncodeKeepsHostileAndLongTextInCheck(t *testing.T) {
 		}
 	}
 }
+
+func TestEncodeTellsTheDeveloperOnlyAboutUnusualGaps(t *testing.T) {
+	for _, quiet := range []bool{true, false} {
+		var out strings.Builder
+		v := contract.Verdict{Action: contract.Allow, Checks: []contract.Check{{Name: "opengrep", Status: contract.Partial, Detail: "d", Quiet: quiet}}}
+		if err := claude.Encode(&out, contract.TurnEnd, v); err != nil {
+			t.Fatal(err)
+		}
+		if silent := out.Len() == 0; silent != quiet {
+			t.Errorf("quiet %v: got %q", quiet, out.String())
+		}
+	}
+}

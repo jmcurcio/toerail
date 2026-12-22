@@ -86,6 +86,7 @@ type Check struct {
 	Detail  string  `json:"detail,omitempty"`
 	Millis  int64   `json:"millis"`
 	CostUSD float64 `json:"cost_usd,omitempty"` // reviewer only
+	Quiet   bool    `json:"quiet,omitempty"`    // the gap is routine: record it, but do not tell the developer
 }
 
 type Action string

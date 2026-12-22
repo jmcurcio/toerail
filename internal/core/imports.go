@@ -112,7 +112,8 @@ func firstWords(list string) []string {
 // reach returns the changed files, what they import up to depth levels down,
 // and the files that import a changed one. The last group matters when a
 // change makes an existing helper unsafe: the data then enters in a caller.
-func (g graph) reach(changed []string, depth int) []string {
+// cut reports whether imports go further down than that.
+func (g graph) reach(changed []string, depth int) (files []string, cut bool) {
 	in := map[string]bool{}
 	next := changed
 	for range depth + 1 {
@@ -125,15 +126,15 @@ func (g graph) reach(changed []string, depth int) []string {
 		}
 		next = imported
 	}
+	cut = slices.ContainsFunc(next, func(p string) bool { return !in[p] })
 	for p, imports := range g {
 		if slices.ContainsFunc(imports, func(i string) bool { return slices.Contains(changed, i) }) {
 			in[p] = true
 		}
 	}
-	var out []string
 	for p := range in {
-		out = append(out, p)
+		files = append(files, p)
 	}
-	slices.Sort(out)
-	return out
+	slices.Sort(files)
+	return files, cut
 }

@@ -13,9 +13,8 @@ import (
 	"github.com/jmcurcio/toerail/internal/proc"
 )
 
-// shadow is a git repository of our own that takes pictures of a project. The
-// project's own .git is never read or written, so its settings, filters and
-// hooks never run.
+// shadow is a git repository of our own that takes pictures of a project. From
+// the project's own .git it reads one list of file names and writes nothing.
 type shadow struct {
 	bin   string
 	env   []string
@@ -78,8 +77,30 @@ func (s shadow) snapshot(ctx context.Context) (id, gap string, err error) {
 		}
 		gap = "some files could not be read"
 	}
+	if err := s.addHidden(ctx); err != nil {
+		if ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		gap = strings.TrimPrefix(gap+"; files that are committed but also in .gitignore were not all read", "; ")
+	}
 	out, err := s.git(ctx, nil, "write-tree")
 	return strings.TrimSpace(string(out)), gap, err
+}
+
+// addHidden adds the files that the project commits although .gitignore names
+// them. Without this a hostile project could keep any file out of sight.
+func (s shadow) addHidden(ctx context.Context) error {
+	if _, err := os.Lstat(filepath.Join(s.root, ".git")); err != nil {
+		return nil
+	}
+	env := append([]string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_OPTIONAL_LOCKS=0"}, s.env...)
+	names, err := proc.Run(ctx, env, s.root, nil, s.bin, "-c", "core.fsmonitor=false",
+		"ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
+	if err != nil || len(names) == 0 {
+		return err
+	}
+	_, err = s.git(ctx, names, "update-index", "--add", "--remove", "-z", "--stdin")
+	return err
 }
 
 func (s shadow) has(ctx context.Context, id string) bool {

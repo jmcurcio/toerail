@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/jmcurcio/toerail/internal/contract"
+	"github.com/jmcurcio/toerail/internal/engines"
 	"github.com/jmcurcio/toerail/internal/review"
 )
 
@@ -139,7 +140,8 @@ func (j job) scanChange(ctx context.Context, c change, changed []string) ([]cont
 		if depth == 2 {
 			scanCtx, cancel = context.WithTimeout(ctx, j.Limits.Deep)
 		}
-		files = append(graph.reach(changed, depth), pathSettings(c.nowTree)...)
+		reached, cut := graph.reach(changed, depth)
+		files = append(reached, pathSettings(c.nowTree)...)
 		content, err := c.read(scanCtx, c.nowTree, files)
 		if err != nil {
 			cancel()
@@ -147,12 +149,15 @@ func (j job) scanChange(ctx context.Context, c change, changed []string) ([]cont
 		}
 		found, check = j.scanFiles(scanCtx, fmt.Sprint("new", depth), content, depth)
 		cancel()
+		if cut && check.Status == contract.Ran {
+			check.Status, check.Detail, check.Quiet = contract.Partial, engines.PastDepth, true
+		}
 		if check.Status != contract.TimedOut || ctx.Err() != nil {
 			break
 		}
 	}
 	if depth == 1 && finished(check) {
-		check.Status = contract.Partial
+		check.Status, check.Quiet = contract.Partial, false
 		check.Detail = strings.TrimSuffix("followed calls one deep only, because two deep took too long; "+check.Detail, "; ")
 	}
 	if len(found) == 0 {
@@ -177,7 +182,7 @@ func unsure(found []contract.Finding, check contract.Check) ([]contract.Finding,
 			found[i].Confidence = contract.Medium
 		}
 	}
-	check.Status = contract.Partial
+	check.Status, check.Quiet = contract.Partial, false
 	check.Detail = strings.TrimPrefix(check.Detail+"; could not compare with the code before this turn, so findings may be old", "; ")
 	return found, check
 }

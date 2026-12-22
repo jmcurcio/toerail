@@ -19,6 +19,9 @@ import (
 	"github.com/jmcurcio/toerail/rules"
 )
 
+// PastDepth is the one gap that most real projects have on most turns.
+const PastDepth = "some call chains are longer than the search depth"
+
 type Opengrep struct {
 	Bin string
 	Env []string
@@ -61,7 +64,7 @@ type output struct {
 func (o Opengrep) Scan(ctx context.Context, dir string, files []string, depth int) ([]contract.Finding, contract.Check) {
 	start := time.Now()
 	found, status, detail := o.scan(ctx, dir, files, depth)
-	return found, contract.Check{Name: "opengrep", Status: status, Detail: detail, Millis: time.Since(start).Milliseconds()}
+	return found, contract.Check{Name: "opengrep", Status: status, Detail: detail, Millis: time.Since(start).Milliseconds(), Quiet: detail == PastDepth}
 }
 
 func (o Opengrep) scan(ctx context.Context, dir string, files []string, depth int) ([]contract.Finding, contract.Status, string) {
@@ -133,7 +136,7 @@ func (out output) gaps(files []string) []string {
 		gaps = append(gaps, "Opengrep reported "+list(slices.Sorted(maps.Keys(other))))
 	}
 	if short {
-		gaps = append(gaps, "some call chains are longer than the search depth")
+		gaps = append(gaps, PastDepth)
 	}
 	return gaps
 }

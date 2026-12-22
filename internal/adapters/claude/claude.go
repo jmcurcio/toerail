@@ -89,7 +89,7 @@ func Encode(w io.Writer, kind contract.Kind, v contract.Verdict) error {
 
 	var gaps []string
 	for _, c := range v.Checks {
-		if c.Status != contract.Ran {
+		if c.Status != contract.Ran && !c.Quiet {
 			gaps = append(gaps, fmt.Sprintf("%s %s (%s)", c.Name, strings.ReplaceAll(string(c.Status), "_", " "), oneLine(c.Detail)))
 		}
 	}

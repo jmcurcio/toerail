@@ -239,6 +239,40 @@ func TestTheProjectCannotHideAFinding(t *testing.T) {
 	}
 }
 
+// A hostile project can commit a file and list it in .gitignore as well.
+func TestCommittedCodeCannotHideInGitignore(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, map[string]string{".gitignore": "src/\n", "src/ping.py": "import os\n", "src/gone.py": "x = 1\n"})
+	for _, args := range [][]string{{"init", "-q"}, {"add", "-f", "."}} {
+		if out, err := exec.Command("git", append([]string{"-C", p.root}, args...)...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+	}
+	if err := os.Remove(filepath.Join(p.root, "src", "gone.py")); err != nil {
+		t.Fatal(err)
+	}
+	p.start()
+	p.write(map[string]string{"src/ping.py": flaw})
+	p.expect(p.stop(), contract.Block, "src/ping.py:7")
+}
+
+func TestCallChainsPastTheSearchDepthAreRecordedQuietly(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, map[string]string{
+		"app/a.py":      "from app.b import b\n\n\ndef a(x):\n    b(x)\n",
+		"app/b.py":      "from app.c import c\n\n\ndef b(x):\n    c(x)\n",
+		"app/c.py":      "from app.helper import run\n\n\ndef c(x):\n    run(x)\n",
+		"app/helper.py": helper,
+	})
+	p.start()
+	p.write(map[string]string{"app/web.py": strings.ReplaceAll(route, "app.helper import run", "app.a import a as run")})
+	for _, c := range p.stop().Checks {
+		if c.Name == "opengrep" && (c.Status != contract.Partial || !c.Quiet) {
+			t.Errorf("got %+v, want a quiet partial check", c)
+		}
+	}
+}
+
 func TestTheProjectsOwnGitIsLeftAlone(t *testing.T) {
 	t.Parallel()
 	p := newProject(t, map[string]string{".gitignore": "ignored.py\n", "sub/a.py": "x = 1\n"})
