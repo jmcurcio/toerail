@@ -100,7 +100,7 @@ func (r Reviewer) review(ctx context.Context, files []File, omitted int, check *
 	}
 	if omitted > 0 {
 		check.Status = contract.Partial
-		check.Detail = strings.TrimPrefix(fmt.Sprintf("%s; %d changed files were too large to review", check.Detail, omitted), "; ")
+		check.Detail = strings.TrimPrefix(fmt.Sprintf("%s; changed files too large to review: %d", check.Detail, omitted), "; ")
 	}
 	return found
 }

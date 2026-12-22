@@ -146,5 +146,5 @@ func TestReviewerSaysWhatWasTooLarge(t *testing.T) {
 	p := setUp(t, answer(), nil)
 	p.start()
 	p.write(map[string]string{"admin.py": adminRoute, "lock.json": strings.Repeat("x", 200_000)})
-	p.expectCheck(p.stop(), "reviewer", contract.Partial, "1 changed files")
+	p.expectCheck(p.stop(), "reviewer", contract.Partial, "too large to review: 1")
 }
