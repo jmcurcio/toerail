@@ -303,6 +303,32 @@ func TestCommittedCodeCannotHideInGitignore(t *testing.T) {
 	}
 }
 
+func TestOddFolderNamesCannotHideInGitignore(t *testing.T) {
+	t.Parallel()
+	for folder, rule := range map[string]string{
+		":":          ":/",
+		"[x]*":       "\\[x\\]\\*/",
+		"cafe\u0301": "caf\u00e9/", // the same name on macOS, in two spellings
+	} {
+		p := newProject(t, map[string]string{".gitignore": rule + "\n", folder + "/ping.py": "import os\n", "ok.py": "x = 1\n"})
+		p.sh(".", commit)
+		p.start()
+		p.write(map[string]string{folder + "/ping.py": flaw})
+		p.expect(p.stop(), contract.Block, folder+"/ping.py:7")
+	}
+}
+
+func TestGitWarningsAboutSettingsAreNoGap(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, map[string]string{".gitattributes": "*.txt text eol=lf # keep unix\n!foo text\n", "rules": "*.log\n"})
+	p.sh(".", "ln -s rules .gitignore")
+	p.start()
+	p.write(map[string]string{"notes.txt": "x"})
+	if v := p.stop(); len(v.Checks) > 0 {
+		t.Errorf("checks: %+v", v.Checks)
+	}
+}
+
 func TestGitSettingsInTheProjectRunNothing(t *testing.T) {
 	t.Parallel()
 	for name, settings := range map[string]string{
@@ -422,6 +448,23 @@ func TestIncompleteChecksAreReported(t *testing.T) {
 		if v := p.stop(); len(v.Checks) > 0 {
 			t.Errorf("an untouched link was reported: %+v", v.Checks)
 		}
+	})
+	t.Run("old link to a file that is not in the snapshot", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, map[string]string{".gitignore": "gen/\n", "gen/a.py": "x = 1\n"})
+		outside := filepath.Join(t.TempDir(), "out.py")
+		write(t, outside, "x = 1\n")
+		p.sh(".", "ln -s gen/a.py in.py; ln -s '"+outside+"' out.py; touch -t 202001010000 gen/a.py '"+outside+"'")
+		p.start()
+		if v := p.stop(); len(v.Checks) > 0 {
+			t.Errorf("untouched links were reported: %+v", v.Checks)
+		}
+		p.start()
+		p.write(map[string]string{"gen/a.py": flaw})
+		write(t, outside, flaw)
+		v := p.stop()
+		p.expectCheck(v, "snapshot", contract.Partial, "the link in.py")
+		p.expectCheck(v, "snapshot", contract.Partial, "the link out.py")
 	})
 	t.Run("edit outside the project", func(t *testing.T) {
 		t.Parallel()
@@ -597,6 +640,22 @@ func TestRepeatedImportsStayCheap(t *testing.T) { // not parallel: it measures m
 	runtime.ReadMemStats(&after)
 	// 20,000 imports of 500 files take 160 MB when each one is kept.
 	if used := after.TotalAlloc - before.TotalAlloc; used > 100<<20 {
+		t.Errorf("the check used %d MB", used>>20)
+	}
+}
+
+func TestDeletingALargeFileStaysCheap(t *testing.T) { // not parallel: it measures memory
+	p := newProject(t, map[string]string{"data.csv": strings.Repeat("1,2,3\n", 5<<20)})
+	p.start()
+	p.sh(".", "rm data.csv")
+	p.write(map[string]string{"ping.py": flaw})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	v := p.stop()
+	runtime.ReadMemStats(&after)
+	p.expect(v, contract.Block, "ping.py:7")
+	p.expectCheck(v, "reviewer", contract.Partial, "past the size limit: 1")
+	if used := after.TotalAlloc - before.TotalAlloc; used > 30<<20 {
 		t.Errorf("the check used %d MB", used>>20)
 	}
 }

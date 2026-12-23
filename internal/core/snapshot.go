@@ -47,7 +47,9 @@ func (s shadow) git(ctx context.Context, stdin []byte, args ...string) ([]byte, 
 // run also returns what git wrote to standard error.
 func (s shadow) run(ctx context.Context, stdin []byte, args ...string) (out []byte, warnings string, err error) {
 	env := slices.Concat(gitEnv, []string{"GIT_INDEX_FILE=" + s.index}, s.env)
-	argv := []string{s.bin, "--git-dir=" + s.dir, "--work-tree=" + s.root}
+	// macOS can spell an accented name in two ways. Taking names as they are on
+	// disk keeps .gitignore from matching the other spelling.
+	argv := []string{s.bin, "-c", "core.precomposeunicode=false", "--git-dir=" + s.dir, "--work-tree=" + s.root}
 	if args[0] != "check-ignore" { // it refuses this option
 		argv = append(argv, "--literal-pathspecs")
 	}
@@ -92,8 +94,9 @@ func (s shadow) snapshot(ctx context.Context) (id, gap string, err error) {
 	if err != nil && !exited(err, 1) {
 		return "", "", err
 	}
-	// git only warns about a folder it may not list.
-	if err != nil || warnings != "" {
+	// git only warns about a folder it may not list. Its other warnings are
+	// about settings files.
+	if err != nil || strings.Contains(warnings, "could not open directory") {
 		gap = "some files could not be read"
 	}
 	if err := s.addHidden(ctx); err != nil {
@@ -145,6 +148,8 @@ func (s shadow) addHidden(ctx context.Context) error {
 	if err != nil || len(names) == 0 {
 		return err
 	}
+	// "./" keeps a name that starts with a colon from being read as a pattern.
+	names = append([]byte("./"), bytes.ReplaceAll(bytes.TrimSuffix(names, []byte{0}), []byte{0}, []byte("\x00./"))...)
 	names, _, err = s.run(ctx, names, "check-ignore", "--no-index", "-z", "--stdin")
 	if exited(err, 1) { // none is ignored
 		return nil

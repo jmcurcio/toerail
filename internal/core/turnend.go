@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,15 @@ type change struct {
 
 func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 	v := contract.Verdict{Action: contract.Allow, Round: s.Round}
+	now := time.Now()
+	if !s.Open {
+		// The agent went on after a check without a new prompt. Until this
+		// check completes, the next prompt must not take a new snapshot.
+		s.Open = true
+		if err := j.save(s); err != nil {
+			return notChecked(contract.Failed, err.Error())
+		}
+	}
 	c := change{shadow: j.shadow(s.Root), base: s.Base}
 	var gap string
 	var err error
@@ -43,7 +53,7 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 		if b.mode == nested {
 			gap = strings.TrimPrefix(gap+"; the nested git repository "+p+" is not covered", "; ")
 		}
-		if b.mode == "120000" && isCode(p) && (b != c.baseTree[p] || c.writtenThrough(p)) {
+		if b.mode == "120000" && isCode(p) && (b != c.baseTree[p] || c.writtenThrough(p, s.Since)) {
 			gap = strings.TrimPrefix(gap+"; the link "+p+" is not followed", "; ")
 		}
 	}
@@ -92,7 +102,7 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 		}
 		s.Round, s.Open = 0, !scanned
 		if scanned {
-			s.Base = c.now
+			s.Base, s.Since = c.now, now
 		}
 	}
 	if err := j.save(s); err != nil {
@@ -101,16 +111,22 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 	return v
 }
 
-// writtenThrough reports whether the turn changed the file that a link leads
-// to, when that file has no code name of its own.
-func (c change) writtenThrough(link string) bool {
+// writtenThrough reports whether a file that a link leads to has changed since
+// the last snapshot and is not checked under its own name.
+func (c change) writtenThrough(link string, since time.Time) bool {
 	real, err := filepath.EvalSymlinks(filepath.Join(c.root, filepath.FromSlash(link)))
-	if err != nil || !inside(c.root, real) || isCode(real) {
+	if err != nil {
 		return false
 	}
-	rel, _ := filepath.Rel(c.root, real)
-	target := filepath.ToSlash(rel)
-	return c.nowTree[target] != c.baseTree[target]
+	if rel, err := filepath.Rel(c.root, real); err == nil {
+		target := filepath.ToSlash(rel)
+		if b, ok := c.nowTree[target]; ok {
+			return !isCode(target) && b != c.baseTree[target]
+		}
+	}
+	// The snapshot does not hold it: it is outside the project, or ignored.
+	info, err := os.Stat(real)
+	return err == nil && info.Mode().IsRegular() && !info.ModTime().Before(since)
 }
 
 // files lists the regular files that the turn added, changed or deleted.
@@ -251,13 +267,18 @@ func (j job) review(ctx context.Context, c change, changed []string) ([]contract
 	if err != nil {
 		return failed(err)
 	}
+	// The diff of a large file that was deleted is large too.
+	oldSize, err := c.sizes(ctx, c.baseTree, changed)
+	if err != nil {
+		return failed(err)
+	}
 	var private, omitted int
 	changed = slices.DeleteFunc(slices.Clone(changed), func(p string) bool {
 		switch {
 		case media[strings.ToLower(path.Ext(p))]:
 		case mayHoldSecrets(p):
 			private++
-		case size[p] > maxReview:
+		case max(size[p], oldSize[p]) > maxReview:
 			omitted++
 		default:
 			return false

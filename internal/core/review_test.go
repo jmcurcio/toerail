@@ -196,8 +196,10 @@ func TestReviewerFindingInAFileWithAnOddNameIsKept(t *testing.T) {
 
 func TestATurnCancelledDuringTheReviewIsCheckedAgain(t *testing.T) {
 	t.Parallel()
-	p := setUp(t, "cat >/dev/null; sleep 60", nil)
+	p := newProject(t, nil)
 	p.start()
+	p.stop() // the agent then goes on without a new prompt
+	p.claude("cat >/dev/null; sleep 60")
 	p.write(map[string]string{"admin.py": adminRoute})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	time.AfterFunc(2*time.Second, cancel)

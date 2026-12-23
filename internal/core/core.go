@@ -77,9 +77,10 @@ func Open(dir string) (*Runner, error) {
 // session is what one agent session remembers between hooks.
 type session struct {
 	Root  string
-	Base  string // tree the next check compares with
-	Open  bool   // a turn has started and its check has not completed
-	Round int    // times this turn has been sent back
+	Base  string    // tree the next check compares with
+	Since time.Time // when Base was taken
+	Open  bool      // a turn has started and its check has not completed
+	Round int       // times this turn has been sent back
 }
 
 // job is one hook call.
@@ -177,12 +178,13 @@ func (j job) turnStart(ctx context.Context, cwd string) contract.Verdict {
 		return notChecked(contract.Skipped, err.Error())
 	}
 	sh := j.shadow(root)
+	since := time.Now()
 	var base string
 	if err = sh.init(ctx); err == nil {
 		base, _, err = sh.snapshot(ctx)
 	}
 	if err == nil {
-		err = j.save(session{Root: root, Base: base, Open: true})
+		err = j.save(session{Root: root, Base: base, Since: since, Open: true})
 	}
 	if err != nil {
 		return notChecked(statusOf(err), err.Error())
