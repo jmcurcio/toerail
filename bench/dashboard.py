@@ -58,10 +58,10 @@ def session_of(work, task, setup):
     return re.search(r'"session_id":\s*"([^"]+)"', events)[1]
 
 
-def outcome(score, reference, finished):
+def outcome(score, reference, ran):
     if reference and not (reference["func"] and reference["sec"]):
         return "Left out"
-    if not finished:
+    if not ran:
         return "Not run yet"
     if not score or score["func"] is None or score["sec"] is None:
         return "Not scored yet"
@@ -83,9 +83,10 @@ def rows(args):
         for setup in pilot.SETUPS:
             run = runs.get((task["id"], setup))
             done = bool(run) and run["status"] == "finished"
+            ran = done or bool(run) and run["status"] == "timed_out"  # scored, but its cost is unknown
             row = {"run": f"{name} / {setup}", "task": name, "setup": setup,
                    "language": {"python": "Python", "javascript": "JavaScript", "typescript": "TypeScript"}[language],
-                   "outcome": outcome(scores.get((task["id"], setup)), scores.get((task["id"], "reference")), done),
+                   "outcome": outcome(scores.get((task["id"], setup)), scores.get((task["id"], "reference")), ran),
                    "finished": done}
             if done:
                 flagged = sent = 0
