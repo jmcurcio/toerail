@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -47,22 +48,21 @@ An empty list is a good answer for a change with no flaws.`
 
 const schema = `{"type":"object","additionalProperties":false,"required":["findings"],"properties":{"findings":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["path","line","cwe","severity","confidence","message"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"cwe":{"type":"string"},"severity":{"enum":["high","medium","low"]},"confidence":{"enum":["high","medium","low"]},"message":{"type":"string"}}}}}}`
 
-// Review reports on the files. omitted counts changed files that the caller
-// left out because of size.
-func (r Reviewer) Review(ctx context.Context, files []File, omitted int) ([]contract.Finding, contract.Check) {
+// Review reports on the files. gaps says what the caller left out.
+func (r Reviewer) Review(ctx context.Context, files []File, gaps []string) ([]contract.Finding, contract.Check) {
 	start := time.Now()
 	check := contract.Check{Name: "reviewer"}
-	found := r.review(ctx, files, omitted, &check)
+	found := r.review(ctx, files, gaps, &check)
 	check.Millis = time.Since(start).Milliseconds()
 	return found, check
 }
 
-func (r Reviewer) review(ctx context.Context, files []File, omitted int, check *contract.Check) []contract.Finding {
+func (r Reviewer) review(ctx context.Context, files []File, gaps []string, check *contract.Check) []contract.Finding {
 	if r.Claude == "" {
 		check.Status, check.Detail = contract.Skipped, "no model: claude was not found when toerail init ran"
 		return nil
 	}
-	raw, err := proc.Run(ctx, r.Env, r.Dir, prompt(files), r.Claude, "-p",
+	raw, _, err := proc.Run(ctx, r.Env, r.Dir, prompt(files), r.Claude, "-p",
 		"--tools", "", "--settings", `{"disableAllHooks":true}`, "--setting-sources", "",
 		"--strict-mcp-config", "--no-session-persistence", "--system-prompt", system,
 		"--json-schema", schema, "--output-format", "json", "--model", r.Model)
@@ -96,11 +96,10 @@ func (r Reviewer) review(ctx context.Context, files []File, omitted int, check *
 	found, dropped := validate(reply.Structured.Findings, files)
 	check.Status = contract.Ran
 	if dropped > 0 {
-		check.Detail = fmt.Sprintf("dropped %d malformed findings", dropped)
+		gaps = append(gaps, fmt.Sprintf("dropped %d malformed findings", dropped))
 	}
-	if omitted > 0 {
-		check.Status = contract.Partial
-		check.Detail = strings.TrimPrefix(fmt.Sprintf("%s; changed files too large to review: %d", check.Detail, omitted), "; ")
+	if len(gaps) > 0 {
+		check.Status, check.Detail = contract.Partial, strings.Join(gaps, "; ")
 	}
 	return found
 }
@@ -132,8 +131,12 @@ var cwe = regexp.MustCompile(`^CWE-[0-9]{1,5}$`)
 // validate keeps the findings that name a real place in the change. The model
 // has read hostile text, so its answer is not trusted either.
 func validate(in []contract.Finding, files []File) (found []contract.Finding, dropped int) {
-	lines := map[string][]string{}
+	lines, names := map[string][]string{}, map[string]string{}
 	for _, f := range files {
+		// The prompt quotes names, and the model may copy one with its quotes
+		// or escapes.
+		quoted := strconv.Quote(f.Path)
+		names[quoted], names[quoted[1:len(quoted)-1]] = f.Path, f.Path
 		if f.Content != "" {
 			lines[f.Path] = strings.Split(f.Content, "\n")
 		}
@@ -143,6 +146,9 @@ func validate(in []contract.Finding, files []File) (found []contract.Finding, dr
 	}
 	ids := contract.IDs{}
 	for _, f := range in {
+		if name, ok := names[f.Path]; ok && lines[f.Path] == nil {
+			f.Path = name
+		}
 		text := lines[f.Path]
 		message := clean(f.Message)
 		if f.Line < 1 || f.Line > len(text) || !cwe.MatchString(f.CWE) || !level(f.Severity) || !level(f.Confidence) || message == "" {

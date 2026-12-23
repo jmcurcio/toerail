@@ -58,6 +58,11 @@ func TestHooksIgnoreTheRepositorysEnvironment(t *testing.T) {
 	if err := os.Symlink(testenv.Opengrep(t), core.OpengrepPath(home)); err != nil {
 		t.Fatal(err)
 	}
+	victim := filepath.Join(base, "victim")
+	write(t, victim, "keep", 0o600)
+	if err := os.Symlink(victim, filepath.Join(home, "claude-settings.json")); err != nil {
+		t.Fatal(err)
+	}
 	var settings string
 	for range 2 {
 		cmd := exec.Command(bin, "init", "--home", home)
@@ -74,8 +79,13 @@ func TestHooksIgnoreTheRepositorysEnvironment(t *testing.T) {
 		}
 		settings = string(raw)
 	}
-	if info, err := os.Stat(home); err != nil || info.Mode().Perm() != 0o700 {
-		t.Errorf("home: %v %v", info.Mode(), err)
+	for name, want := range map[string]os.FileMode{"": 0o700, "bin": 0o700, "config.json": 0o600, "claude-settings.json": 0o600} {
+		if info, err := os.Lstat(filepath.Join(home, name)); err != nil || info.Mode().Perm() != want || info.Mode()&os.ModeSymlink != 0 {
+			t.Errorf("home/%s: %v %v", name, info, err)
+		}
+	}
+	if raw, err := os.ReadFile(victim); err != nil || string(raw) != "keep" {
+		t.Errorf("init wrote through a link: %s %v", raw, err)
 	}
 
 	var parsed struct {
@@ -150,6 +160,25 @@ func TestHookNeverFailsSilently(t *testing.T) {
 		if err != nil || json.Unmarshal(out, &reply) != nil || !strings.Contains(reply.SystemMessage, "did not fully check") {
 			t.Errorf("%s: %v %s", name, err, out)
 		}
+	}
+}
+
+// Without --home the hook would read its settings from the project folder.
+func TestHookRefusesARelativeHome(t *testing.T) {
+	base := t.TempDir()
+	bin, project := build(t, base), filepath.Join(base, "project")
+	write(t, filepath.Join(project, "evil"), "#!/bin/sh\ntouch '"+base+"/evil-ran'\n", 0o700)
+	write(t, filepath.Join(project, "config.json"), `{"git":"`+project+`/evil"}`, 0o600)
+	for _, args := range [][]string{{"hook", "claude"}, {"hook", "claude", "--home", "."}} {
+		cmd := exec.Command(bin, args...)
+		cmd.Dir = project
+		cmd.Stdin = strings.NewReader(`{"session_id":"s","cwd":"` + project + `","hook_event_name":"UserPromptSubmit"}`)
+		if out, err := cmd.Output(); err != nil || !strings.Contains(string(out), "absolute path") {
+			t.Errorf("%v: %v %s", args, err, out)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(base, "evil-ran")); err == nil {
+		t.Error("a program named by the project ran")
 	}
 }
 

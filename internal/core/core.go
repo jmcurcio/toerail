@@ -48,6 +48,11 @@ func ConfigPath(dir string) string   { return filepath.Join(dir, "config.json") 
 func OpengrepPath(dir string) string { return filepath.Join(dir, "bin", "opengrep-2.2.0") }
 
 func Open(dir string) (*Runner, error) {
+	// A relative folder would be read from the project, which could then name
+	// the programs we run.
+	if !filepath.IsAbs(dir) {
+		return nil, errors.New("--home must be an absolute path")
+	}
 	raw, err := os.ReadFile(ConfigPath(dir))
 	if err != nil {
 		return nil, fmt.Errorf("run toerail init first: %w", err)
@@ -72,9 +77,10 @@ func Open(dir string) (*Runner, error) {
 // session is what one agent session remembers between hooks.
 type session struct {
 	Root  string
-	Base  string // tree the next check compares with
-	Open  bool   // a turn has started and its check has not completed
-	Round int    // times this turn has been sent back
+	Base  string    // tree the next check compares with
+	Since time.Time // when Base was taken
+	Open  bool      // a turn has started and its check has not completed
+	Round int       // times this turn has been sent back
 }
 
 // job is one hook call.
@@ -157,6 +163,13 @@ func (j job) turnStart(ctx context.Context, cwd string) contract.Verdict {
 	if err == nil && s.Open && j.shadow(s.Root).has(ctx, s.Base) {
 		// The last turn never finished its check, because of Esc or an API
 		// error. The next check then covers both turns.
+		s.Round = 0
+		if err := j.save(s); err != nil {
+			return notChecked(contract.Failed, err.Error())
+		}
+		if root, err := j.root(cwd); err == nil && root != s.Root {
+			return notChecked(contract.Skipped, "changes in "+root+" are not checked until the open check of "+s.Root+" is done")
+		}
 		return contract.Verdict{Action: contract.Allow}
 	}
 	root, err := j.root(cwd)
@@ -165,12 +178,13 @@ func (j job) turnStart(ctx context.Context, cwd string) contract.Verdict {
 		return notChecked(contract.Skipped, err.Error())
 	}
 	sh := j.shadow(root)
+	since := time.Now()
 	var base string
 	if err = sh.init(ctx); err == nil {
 		base, _, err = sh.snapshot(ctx)
 	}
 	if err == nil {
-		err = j.save(session{Root: root, Base: base, Open: true})
+		err = j.save(session{Root: root, Base: base, Since: since, Open: true})
 	}
 	if err != nil {
 		return notChecked(statusOf(err), err.Error())
@@ -228,7 +242,15 @@ func (j job) edit(ctx context.Context, s session, files []string) contract.Verdi
 	now := map[string][]byte{}
 	for _, f := range files {
 		real, err := filepath.EvalSymlinks(f)
-		if err != nil || !inside(s.Root, real) || !isCode(real) {
+		if err != nil || !isCode(f) && !isCode(real) {
+			continue
+		}
+		if !inside(s.Root, real) {
+			v.Checks = append(v.Checks, contract.Check{Name: "edit scan", Status: contract.Skipped, Detail: f + " is outside the project folder"})
+			continue
+		}
+		if !isCode(real) {
+			v.Checks = append(v.Checks, contract.Check{Name: "edit scan", Status: contract.Skipped, Detail: f + " is a link to a file that is not code"})
 			continue
 		}
 		rel, _ := filepath.Rel(s.Root, real)
@@ -258,7 +280,7 @@ func (j job) edit(ctx context.Context, s session, files []string) contract.Verdi
 		}
 		found = without(found, known)
 	}
-	v.Findings, v.Checks = found, []contract.Check{check}
+	v.Findings, v.Checks = found, append(v.Checks, check)
 	if len(found) > 0 {
 		v.Action = contract.Advise
 	}
@@ -318,11 +340,11 @@ func (j job) load() (session, error) {
 	return s, json.Unmarshal(raw, &s)
 }
 
-func (j job) save(s session) error { return writeJSON(j.path(), j.tmp, s) }
+func (j job) save(s session) error { return WriteJSON(j.path(), j.tmp, s) }
 
 func (j job) record(start time.Time, ev contract.Event, v contract.Verdict) error {
 	name := strings.ReplaceAll(start.UTC().Format("20060102T150405.000000000"), ".", "") + "-" + j.key + ".json"
-	return writeJSON(filepath.Join(j.dir, "runs", name), filepath.Join(j.dir, "tmp"), struct {
+	return WriteJSON(filepath.Join(j.dir, "runs", name), filepath.Join(j.dir, "tmp"), struct {
 		Time    time.Time        `json:"time"`
 		Millis  int64            `json:"millis"`
 		Event   contract.Event   `json:"event"`
@@ -330,8 +352,9 @@ func (j job) record(start time.Time, ev contract.Event, v contract.Verdict) erro
 	}{start, time.Since(start).Milliseconds(), ev, v})
 }
 
-// writeJSON replaces path in one step, so a reader never sees half a file.
-func writeJSON(path, tmp string, v any) error {
+// WriteJSON replaces path in one step, so a reader never sees half a file. It
+// needs a folder for the new file on the same disk.
+func WriteJSON(path, tmp string, v any) error {
 	raw, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return err

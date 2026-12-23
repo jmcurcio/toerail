@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -25,6 +27,15 @@ type change struct {
 
 func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 	v := contract.Verdict{Action: contract.Allow, Round: s.Round}
+	now := time.Now()
+	if !s.Open {
+		// The agent went on after a check without a new prompt. Until this
+		// check completes, the next prompt must not take a new snapshot.
+		s.Open = true
+		if err := j.save(s); err != nil {
+			return notChecked(contract.Failed, err.Error())
+		}
+	}
 	c := change{shadow: j.shadow(s.Root), base: s.Base}
 	var gap string
 	var err error
@@ -39,8 +50,11 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 	for p, b := range c.nowTree {
 		// ponytail: git stores a nested repository as a link, so its files
 		// stay unseen. Snapshot each one with its own index if that matters.
-		if b.mode == "160000" {
+		if b.mode == nested {
 			gap = strings.TrimPrefix(gap+"; the nested git repository "+p+" is not covered", "; ")
+		}
+		if b.mode == "120000" && isCode(p) && (b != c.baseTree[p] || c.writtenThrough(p, s.Since)) {
+			gap = strings.TrimPrefix(gap+"; the link "+p+" is not followed", "; ")
 		}
 	}
 	if gap != "" {
@@ -69,6 +83,11 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 		v.Checks = append(v.Checks, scan, reviewer)
 	}
 
+	if errors.Is(ctx.Err(), context.Canceled) {
+		// The developer pressed Esc. The snapshot stays, so the next check
+		// covers this turn too.
+		return v
+	}
 	blocking := slices.ContainsFunc(v.Findings, contract.Finding.Blocks)
 	switch {
 	case blocking && s.Round < maxRounds:
@@ -83,13 +102,31 @@ func (j job) turnEnd(ctx context.Context, s session) contract.Verdict {
 		}
 		s.Round, s.Open = 0, !scanned
 		if scanned {
-			s.Base = c.now
+			s.Base, s.Since = c.now, now
 		}
 	}
 	if err := j.save(s); err != nil {
 		v.Checks = append(v.Checks, contract.Check{Name: "session state", Status: contract.Failed, Detail: err.Error()})
 	}
 	return v
+}
+
+// writtenThrough reports whether a file that a link leads to has changed since
+// the last snapshot and is not checked under its own name.
+func (c change) writtenThrough(link string, since time.Time) bool {
+	real, err := filepath.EvalSymlinks(filepath.Join(c.root, filepath.FromSlash(link)))
+	if err != nil {
+		return false
+	}
+	if rel, err := filepath.Rel(c.root, real); err == nil {
+		target := filepath.ToSlash(rel)
+		if b, ok := c.nowTree[target]; ok {
+			return !isCode(target) && b != c.baseTree[target]
+		}
+	}
+	// The snapshot does not hold it: it is outside the project, or ignored.
+	info, err := os.Stat(real)
+	return err == nil && info.Mode().IsRegular() && !info.ModTime().Before(since)
 }
 
 // files lists the regular files that the turn added, changed or deleted.
@@ -129,7 +166,7 @@ func (j job) scanChange(ctx context.Context, c change, changed []string) ([]cont
 		return failed(err)
 	}
 	changed = slices.DeleteFunc(slices.Clone(changed), func(p string) bool { return code[p] == nil })
-	graph := newGraph(code)
+	graph := newGraph(ctx, code)
 
 	var files []string
 	var found []contract.Finding
@@ -196,17 +233,58 @@ func pathSettings(t tree) []string {
 	})
 }
 
-// maxReview caps the text the reviewer reads, in bytes.
-const maxReview = 150_000
+// The reviewer reads at most this many bytes, from this many files.
+const (
+	maxReview      = 150_000
+	maxReviewFiles = 200
+)
+
+// media files hold no code, so leaving them out needs no notice.
+var media = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true, ".avif": true, ".ico": true, ".bmp": true,
+	".mp3": true, ".mp4": true, ".mov": true, ".wav": true, ".webm": true, ".pdf": true,
+	".woff": true, ".woff2": true, ".ttf": true, ".otf": true, ".eot": true,
+}
+
+// mayHoldSecrets goes by the names that such files usually have.
+func mayHoldSecrets(p string) bool {
+	base := strings.ToLower(path.Base(p))
+	switch path.Ext(base) {
+	case ".example", ".sample", ".template":
+		return false
+	case ".pem", ".key", ".p12", ".pfx":
+		return true
+	}
+	return base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasPrefix(base, "id_rsa") || strings.HasPrefix(base, "id_ed25519") ||
+		slices.Contains([]string{".npmrc", ".pypirc", ".netrc", ".pgpass", "credentials"}, base)
+}
 
 func (j job) review(ctx context.Context, c change, changed []string) ([]contract.Finding, contract.Check) {
 	failed := func(err error) ([]contract.Finding, contract.Check) {
 		return nil, contract.Check{Name: "reviewer", Status: statusOf(err), Detail: err.Error()}
 	}
-	content, err := c.read(ctx, c.nowTree, changed)
+	size, err := c.sizes(ctx, c.nowTree, changed)
 	if err != nil {
 		return failed(err)
 	}
+	// The diff of a large file that was deleted is large too.
+	oldSize, err := c.sizes(ctx, c.baseTree, changed)
+	if err != nil {
+		return failed(err)
+	}
+	var private, omitted int
+	changed = slices.DeleteFunc(slices.Clone(changed), func(p string) bool {
+		switch {
+		case media[strings.ToLower(path.Ext(p))]:
+		case mayHoldSecrets(p):
+			private++
+		case max(size[p], oldSize[p]) > maxReview:
+			omitted++
+		default:
+			return false
+		}
+		return true
+	})
 	// Code goes first, so that a large lock file cannot push it out.
 	rank := func(p string) int {
 		if isCode(p) {
@@ -215,27 +293,45 @@ func (j job) review(ctx context.Context, c change, changed []string) ([]contract
 		return 1
 	}
 	changed = slices.SortedStableFunc(slices.Values(changed), func(a, b string) int { return rank(a) - rank(b) })
+	if len(changed) > maxReviewFiles {
+		omitted += len(changed) - maxReviewFiles
+		changed = changed[:maxReviewFiles]
+	}
+	content, err := c.read(ctx, c.nowTree, changed)
+	if err != nil {
+		return failed(err)
+	}
 	var files []review.File
-	size, omitted := 0, 0
+	total, binary := 0, 0
 	for _, p := range changed {
 		if !isCode(p) && bytes.IndexByte(content[p], 0) >= 0 {
-			continue // an image or another binary file
+			binary++
+			continue
 		}
 		f := review.File{Path: p, Content: string(content[p])}
-		if size+len(f.Content) <= maxReview && c.baseTree[p].regular() {
+		if total+len(f.Content) <= maxReview && c.baseTree[p].regular() {
 			if f.Diff, err = c.diff(ctx, c.base, c.now, p); err != nil {
 				return failed(err)
 			}
 		}
-		if size+len(f.Content)+len(f.Diff) > maxReview {
+		if total+len(f.Content)+len(f.Diff) > maxReview {
 			omitted++
 			continue
 		}
-		size += len(f.Content) + len(f.Diff)
+		total += len(f.Content) + len(f.Diff)
 		files = append(files, f)
 	}
 	r := review.Reviewer{Claude: j.cfg.Claude, Model: j.cfg.Model, Env: j.env(), Dir: filepath.Join(j.dir, "empty")}
-	return r.Review(ctx, files, omitted)
+	var gaps []string
+	for _, g := range []struct {
+		n    int
+		what string
+	}{{omitted, "past the size limit"}, {private, "not sent, because they may hold secrets"}, {binary, "binary"}} {
+		if g.n > 0 {
+			gaps = append(gaps, fmt.Sprintf("changed files %s: %d", g.what, g.n))
+		}
+	}
+	return r.Review(ctx, files, gaps)
 }
 
 func paths[V any](m map[string]V) []string {

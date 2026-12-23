@@ -79,7 +79,7 @@ func (o Opengrep) scan(ctx context.Context, dir string, files []string, depth in
 	} else {
 		argv = append(argv, "--taint-intrafile")
 	}
-	raw, err := proc.Run(ctx, o.Env, dir, nil, append(argv, ".")...)
+	raw, _, err := proc.Run(ctx, o.Env, dir, nil, append(argv, ".")...)
 	if errors.Is(err, context.DeadlineExceeded) {
 		return nil, contract.TimedOut, "stopped at its time limit"
 	}
@@ -121,10 +121,10 @@ func (out output) gaps(files []string) []string {
 			kind, _ = l[0].(string)
 		}
 		switch {
+		case e.Path != "": // first, because the message then quotes a name from the project
+			broken[filepath.Clean(e.Path)] = true
 		case strings.Contains(e.Message, "the interfile search stopped at depth"):
 			short = true
-		case e.Path != "":
-			broken[filepath.Clean(e.Path)] = true
 		default:
 			other[kind] = true
 		}
