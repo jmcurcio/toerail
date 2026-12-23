@@ -1,9 +1,9 @@
 package main
 
 import (
+	"cmp"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -59,11 +59,14 @@ func initialize(dir string) error {
 		return fmt.Errorf("no pinned Opengrep build for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 
-	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o700); err != nil {
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0o700); err != nil {
 		return err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		return err
+	for _, d := range []string{dir, bin} {
+		if err := os.Chmod(d, 0o700); err != nil {
+			return err
+		}
 	}
 	fmt.Println("Getting Opengrep 2.2.0 (about 170 MB the first time).")
 	if err := fetch(release+build.file, build.sha256, core.OpengrepPath(dir)); err != nil {
@@ -74,13 +77,14 @@ func initialize(dir string) error {
 	if err := exec.Command(core.OpengrepPath(dir), "--version").Run(); err != nil {
 		return fmt.Errorf("Opengrep does not run here: %w", err)
 	}
-	if err := writeJSON(core.ConfigPath(dir), core.Config{Git: git, Claude: claude, Model: "sonnet", Home: me.HomeDir, User: me.Username}); err != nil {
+	if err := core.WriteJSON(core.ConfigPath(dir), dir, core.Config{Git: git, Claude: claude, Model: "sonnet", Home: me.HomeDir, User: me.Username}); err != nil {
 		return err
 	}
 	settings := filepath.Join(dir, "claude-settings.json")
-	if err := writeJSON(settings, hooks(self, dir)); err != nil {
+	if err := core.WriteJSON(settings, dir, hooks(self, dir)); err != nil {
 		return err
 	}
+	fmt.Printf("Toerail will run %s and %s.\n", git, cmp.Or(claude, "no model reviewer"))
 	fmt.Printf("Done. Start Claude Code with:\n  claude --settings %s\n", quote(settings))
 	return nil
 }
@@ -119,14 +123,6 @@ func hooks(self, dir string) any {
 // quote makes s one word for sh.
 func quote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-func writeJSON(path string, v any) error {
-	raw, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return err
-	}
-	return os.WriteFile(path, append(raw, '\n'), 0o600)
 }
 
 // fetch puts the file at url in dest, unless dest already has the right

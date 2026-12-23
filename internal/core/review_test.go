@@ -1,9 +1,11 @@
 package core_test
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -63,7 +65,7 @@ func TestReviewerAnswersAreChecked(t *testing.T) {
 	p.write(map[string]string{"admin.py": adminRoute})
 	v := p.stop()
 	p.expect(v, contract.Advise, "admin.py:3")
-	p.expectCheck(v, "reviewer", contract.Ran, "dropped 6")
+	p.expectCheck(v, "reviewer", contract.Partial, "dropped 6")
 }
 
 func TestReviewerSeesTheChangeAndNothingElse(t *testing.T) {
@@ -141,10 +143,67 @@ func TestReviewerThatCannotAnswerIsReported(t *testing.T) {
 	}
 }
 
-func TestReviewerSaysWhatWasTooLarge(t *testing.T) {
+func TestReviewerSaysWhatItDidNotSee(t *testing.T) {
 	t.Parallel()
-	p := setUp(t, answer(), nil)
+	seen := filepath.Join(t.TempDir(), "prompt")
+	p := setUp(t, "cat >'"+seen+"'; echo '"+noFindings+"'", nil)
 	p.start()
-	p.write(map[string]string{"admin.py": adminRoute, "lock.json": strings.Repeat("x", 200_000)})
-	p.expectCheck(p.stop(), "reviewer", contract.Partial, "too large to review: 1")
+	p.write(map[string]string{
+		"admin.py":     adminRoute,
+		"lock.json":    strings.Repeat("x", 200_000),
+		"index.html":   "<script>\x00</script>",
+		"logo.png":     "\x89PNG\x00",
+		".env":         "TOKEN=hunter2",
+		".env.example": "TOKEN=changeme",
+	})
+	v := p.stop()
+	for _, gap := range []string{"past the size limit: 1", "may hold secrets: 1", "binary: 1"} {
+		p.expectCheck(v, "reviewer", contract.Partial, gap)
+	}
+	prompt, err := os.ReadFile(seen)
+	if err != nil || strings.Contains(string(prompt), "hunter2") || !strings.Contains(string(prompt), "changeme") {
+		t.Errorf("prompt: %v\n%s", err, prompt)
+	}
+}
+
+func TestReviewerReadsALimitedNumberOfFiles(t *testing.T) {
+	t.Parallel()
+	files := map[string]string{"admin.py": adminRoute}
+	for i := range 300 {
+		files["notes/"+itoa(i)+".md"] = "x"
+	}
+	p := setUp(t, answer(opinion("admin.py", 3, "CWE-862", "high", "Anyone can delete a user.")), nil)
+	p.start()
+	p.write(files)
+	v := p.stop()
+	p.expect(v, contract.Block, "admin.py:3")
+	p.expectCheck(v, "reviewer", contract.Partial, "past the size limit: 101")
+}
+
+// The prompt shows a name with quotes and escapes, and the model may copy it.
+func TestReviewerFindingInAFileWithAnOddNameIsKept(t *testing.T) {
+	t.Parallel()
+	for _, name := range []string{`a"b.py`, `a\b.py`, "a\u200bb.py", "a\u00a0b.py"} {
+		quoted := strconv.Quote(name)
+		for _, copied := range []string{name, quoted, quoted[1 : len(quoted)-1]} {
+			p := setUp(t, answer(opinion(copied, 3, "CWE-862", "high", "Anyone can delete a user.")), nil)
+			p.start()
+			p.write(map[string]string{name: adminRoute})
+			p.expect(p.stop(), contract.Block, name+":3")
+		}
+	}
+}
+
+func TestATurnCancelledDuringTheReviewIsCheckedAgain(t *testing.T) {
+	t.Parallel()
+	p := setUp(t, "cat >/dev/null; sleep 60", nil)
+	p.start()
+	p.write(map[string]string{"admin.py": adminRoute})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	time.AfterFunc(2*time.Second, cancel)
+	p.Handle(ctx, contract.Event{Kind: contract.TurnEnd, Session: "s1", Cwd: p.root})
+
+	p.claude(answer(opinion("admin.py", 3, "CWE-862", "high", "Anyone can delete a user.")))
+	p.start()
+	p.expect(p.stop(), contract.Block, "admin.py:3")
 }

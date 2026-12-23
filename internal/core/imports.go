@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"path"
 	"regexp"
 	"slices"
@@ -29,10 +30,11 @@ var (
 // newGraph reads imports with simple patterns. An import that could mean
 // several files counts as all of them: scanning too much is safe, and missing
 // a file is not.
-func newGraph(files map[string][]byte) graph {
-	// A module is found by its path without extension, and an absolute import
-	// by any ending of that path, because the import root is unknown.
-	exact, suffix := map[string][]string{}, map[string][]string{}
+func newGraph(ctx context.Context, files map[string][]byte) graph {
+	// A module is found by its path without extension ("=py:app/db"), and an
+	// absolute import by any ending of that path ("py:db"), because the import
+	// root is unknown.
+	modules := map[string][]string{}
 	for p := range files {
 		family := languages[path.Ext(p)]
 		stem := strings.TrimSuffix(p, path.Ext(p))
@@ -41,9 +43,9 @@ func newGraph(files map[string][]byte) graph {
 			stems = append(stems, path.Dir(stem))
 		}
 		for _, m := range stems {
-			exact[family+":"+m] = append(exact[family+":"+m], p)
+			modules["="+family+":"+m] = append(modules["="+family+":"+m], p)
 			for {
-				suffix[family+":"+m] = append(suffix[family+":"+m], p)
+				modules[family+":"+m] = append(modules[family+":"+m], p)
 				_, rest, ok := strings.Cut(m, "/")
 				if !ok {
 					break
@@ -55,26 +57,36 @@ func newGraph(files map[string][]byte) graph {
 
 	g := graph{}
 	for p, content := range files {
+		if ctx.Err() != nil {
+			break // whoever uses the graph next sees the same error
+		}
 		text := string(content)
-		add := func(found []string) { g[p] = append(g[p], found...) }
+		// A file that repeats an import must not make the list grow.
+		seen := map[string]bool{}
+		add := func(module string) {
+			if !seen[module] {
+				seen[module] = true
+				g[p] = append(g[p], modules[module]...)
+			}
+		}
 		if languages[path.Ext(p)] == "py" {
 			for _, m := range pyFrom.FindAllStringSubmatch(text, -1) {
-				module, table := strings.ReplaceAll(m[2], ".", "/"), suffix
+				module, table := strings.ReplaceAll(m[2], ".", "/"), "py:"
 				if m[1] != "" {
 					dir := path.Dir(p)
 					for range len(m[1]) - 1 {
 						dir = path.Dir(dir)
 					}
-					module, table = path.Join(dir, module), exact
+					module, table = path.Join(dir, module), "=py:"
 				}
-				add(table["py:"+module])
+				add(table + module)
 				for _, name := range firstWords(strings.Trim(m[3], "()")) {
-					add(table["py:"+path.Join(module, name)])
+					add(table + path.Join(module, name))
 				}
 			}
 			for _, m := range pyImport.FindAllStringSubmatch(text, -1) {
 				for _, name := range firstWords(m[1]) {
-					add(suffix["py:"+strings.ReplaceAll(name, ".", "/")])
+					add("py:" + strings.ReplaceAll(name, ".", "/"))
 				}
 			}
 			continue
@@ -85,13 +97,13 @@ func newGraph(files map[string][]byte) graph {
 				spec = strings.TrimSuffix(spec, path.Ext(spec))
 			}
 			if strings.HasPrefix(spec, ".") {
-				add(exact["js:"+path.Join(path.Dir(p), spec)])
+				add("=js:" + path.Join(path.Dir(p), spec))
 				continue
 			}
-			add(suffix["js:"+spec])
+			add("js:" + spec)
 			// "@/lib/db", "~/lib/db" and "$lib/db" stand for a folder.
 			if first, rest, ok := strings.Cut(spec, "/"); ok && strings.ContainsAny(first[:min(1, len(first))], "@~#$") {
-				add(suffix["js:"+rest])
+				add("js:" + rest)
 			}
 		}
 	}
@@ -127,8 +139,12 @@ func (g graph) reach(changed []string, depth int) (files []string, cut bool) {
 		next = imported
 	}
 	cut = slices.ContainsFunc(next, func(p string) bool { return !in[p] })
+	isChanged := map[string]bool{}
+	for _, p := range changed {
+		isChanged[p] = true
+	}
 	for p, imports := range g {
-		if slices.ContainsFunc(imports, func(i string) bool { return slices.Contains(changed, i) }) {
+		if slices.ContainsFunc(imports, func(i string) bool { return isChanged[i] }) {
 			in[p] = true
 		}
 	}

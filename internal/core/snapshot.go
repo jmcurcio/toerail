@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/jmcurcio/toerail/internal/proc"
@@ -28,20 +30,33 @@ type tree map[string]blob
 
 type blob struct{ mode, id string }
 
+// nested is the mode of a git repository inside the project.
+const nested = "160000"
+
 func (b blob) regular() bool { return b.mode == "100644" || b.mode == "100755" }
 
+// gitEnv keeps git from reading the developer's settings and from starting a
+// download. A project that lacks an object can name a command to fetch it.
+var gitEnv = []string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_OPTIONAL_LOCKS=0", "GIT_NO_LAZY_FETCH=1", "GIT_ALLOW_PROTOCOL=none"}
+
 func (s shadow) git(ctx context.Context, stdin []byte, args ...string) ([]byte, error) {
-	env := append([]string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_INDEX_FILE=" + s.index}, s.env...)
-	argv := append([]string{s.bin, "--git-dir=" + s.dir, "--work-tree=" + s.root, "--literal-pathspecs"}, args...)
-	out, err := proc.Run(ctx, env, s.root, stdin, argv...)
-	if exit, ok := errors.AsType[*exec.ExitError](err); ok {
-		line, _, _ := strings.Cut(string(exit.Stderr), "\n")
-		return out, fmt.Errorf("git %s: %w: %.200s", args[0], err, line)
+	out, _, err := s.run(ctx, stdin, args...)
+	return out, err
+}
+
+// run also returns what git wrote to standard error.
+func (s shadow) run(ctx context.Context, stdin []byte, args ...string) (out []byte, warnings string, err error) {
+	env := slices.Concat(gitEnv, []string{"GIT_INDEX_FILE=" + s.index}, s.env)
+	argv := []string{s.bin, "--git-dir=" + s.dir, "--work-tree=" + s.root}
+	if args[0] != "check-ignore" { // it refuses this option
+		argv = append(argv, "--literal-pathspecs")
 	}
+	out, stderr, err := proc.Run(ctx, env, s.root, stdin, append(argv, args...)...)
 	if err != nil {
-		return out, fmt.Errorf("git %s: %w", args[0], err)
+		line, _, _ := strings.Cut(string(stderr), "\n")
+		err = fmt.Errorf("git %s: %w: %.200s", args[0], err, line)
 	}
-	return out, nil
+	return out, string(stderr), err
 }
 
 // init makes the repository if it is not there yet.
@@ -70,11 +85,15 @@ func (s shadow) snapshot(ctx context.Context) (id, gap string, err error) {
 	// A killed hook leaves the lock behind. Claude Code runs a session's
 	// prompt and stop hooks one at a time, so nobody else holds it.
 	_ = os.Remove(s.index + ".lock")
-	if _, err := s.git(ctx, nil, "add", "-A", "--ignore-errors"); err != nil {
-		exit, ok := errors.AsType[*exec.ExitError](err)
-		if !ok || exit.ExitCode() != 1 {
-			return "", "", err
-		}
+	if err := s.forgetNested(ctx); err != nil {
+		return "", "", err
+	}
+	_, warnings, err := s.run(ctx, nil, "add", "-A", "--ignore-errors", "--no-warn-embedded-repo")
+	if err != nil && !exited(err, 1) {
+		return "", "", err
+	}
+	// git only warns about a folder it may not list.
+	if err != nil || warnings != "" {
 		gap = "some files could not be read"
 	}
 	if err := s.addHidden(ctx); err != nil {
@@ -87,16 +106,50 @@ func (s shadow) snapshot(ctx context.Context) (id, gap string, err error) {
 	return strings.TrimSpace(string(out)), gap, err
 }
 
+func exited(err error, code int) bool {
+	exit, ok := errors.AsType[*exec.ExitError](err)
+	return ok && exit.ExitCode() == code
+}
+
+// forgetNested drops nested repositories from the index. For one that it
+// already knows, git add starts git status inside it, and that runs commands
+// from the nested repository's own settings.
+func (s shadow) forgetNested(ctx context.Context) error {
+	out, err := s.git(ctx, nil, "ls-files", "-z", "--stage")
+	if err != nil {
+		return err
+	}
+	var names bytes.Buffer
+	for line := range strings.SplitSeq(string(out), "\x00") {
+		if meta, name, ok := strings.Cut(line, "\t"); ok && strings.HasPrefix(meta, nested+" ") {
+			names.WriteString(name + "\x00")
+		}
+	}
+	if names.Len() == 0 {
+		return nil
+	}
+	_, err = s.git(ctx, names.Bytes(), "update-index", "--force-remove", "-z", "--stdin")
+	return err
+}
+
 // addHidden adds the files that the project commits although .gitignore names
-// them. Without this a hostile project could keep any file out of sight.
+// them. Without this a hostile project could keep any file out of sight. The
+// project's git only lists names. Its settings could change what is ignored,
+// so our own git decides that.
 func (s shadow) addHidden(ctx context.Context) error {
 	if _, err := os.Lstat(filepath.Join(s.root, ".git")); err != nil {
 		return nil
 	}
-	env := append([]string{"GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null", "GIT_OPTIONAL_LOCKS=0"}, s.env...)
-	names, err := proc.Run(ctx, env, s.root, nil, s.bin, "-c", "core.fsmonitor=false",
-		"ls-files", "-z", "--cached", "--ignored", "--exclude-standard")
+	names, _, err := proc.Run(ctx, slices.Concat(gitEnv, s.env), s.root, nil, s.bin,
+		"-c", "core.fsmonitor=false", "--work-tree="+s.root, "ls-files", "-z", "--cached")
 	if err != nil || len(names) == 0 {
+		return err
+	}
+	names, _, err = s.run(ctx, names, "check-ignore", "--no-index", "-z", "--stdin")
+	if exited(err, 1) { // none is ignored
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	_, err = s.git(ctx, names, "update-index", "--add", "--remove", "-z", "--stdin")
@@ -121,6 +174,36 @@ func (s shadow) list(ctx context.Context, id string) (tree, error) {
 		}
 	}
 	return t, nil
+}
+
+// sizes returns the size in bytes of each regular file among paths.
+func (s shadow) sizes(ctx context.Context, t tree, paths []string) (map[string]int, error) {
+	var ask bytes.Buffer
+	var want []string
+	for _, p := range paths {
+		if t[p].regular() {
+			want = append(want, p)
+			ask.WriteString(t[p].id + "\n")
+		}
+	}
+	size := map[string]int{}
+	if len(want) == 0 {
+		return size, nil
+	}
+	out, err := s.git(ctx, ask.Bytes(), "cat-file", "--batch-check=%(objectsize)")
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Fields(string(out))
+	if len(lines) != len(want) {
+		return nil, errors.New("git cat-file: some files are missing")
+	}
+	for i, p := range want {
+		if size[p], err = strconv.Atoi(lines[i]); err != nil {
+			return nil, err
+		}
+	}
+	return size, nil
 }
 
 // read returns the content of each path in t. Paths that t lacks, links and

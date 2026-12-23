@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -221,6 +222,19 @@ func TestThreeRoundsThenHandOver(t *testing.T) {
 	p.expect(p.stop(), contract.Allow)
 }
 
+func TestANewPromptStartsTheRoundsAgain(t *testing.T) {
+	t.Parallel()
+	p := newProject(t, nil)
+	p.start()
+	p.write(map[string]string{"ping.py": flaw})
+	p.stop()
+	p.stop()
+	p.start() // the developer pressed Esc and typed something else
+	if v := p.stop(); v.Round != 1 {
+		t.Errorf("round %d, want 1", v.Round)
+	}
+}
+
 func TestTheProjectCannotHideAFinding(t *testing.T) {
 	t.Parallel()
 	seen := filepath.Join(t.TempDir(), "prompt")
@@ -239,21 +253,94 @@ func TestTheProjectCannotHideAFinding(t *testing.T) {
 	}
 }
 
+// sh runs a script in a folder of the project.
+func (p project) sh(dir, script string) {
+	p.Helper()
+	cmd := exec.Command("sh", "-ec", script)
+	cmd.Dir = filepath.Join(p.root, dir)
+	cmd.Env = append(os.Environ(), "HOME="+p.home, "EVIL="+p.evil())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		p.Fatalf("%s: %v: %s", script, err, out)
+	}
+}
+
+const commit = "git init -q; git add -f .; git -c user.name=x -c user.email=x@example.com commit -qm x; "
+
+// evil is a command that leaves a mark when it runs.
+func (p project) evil() string {
+	p.Helper()
+	script := filepath.Join(p.home, "evil")
+	write(p.T, script, "#!/bin/sh\ntouch '"+script+"-ran'\ncat\n")
+	if err := os.Chmod(script, 0o700); err != nil {
+		p.Fatal(err)
+	}
+	return script
+}
+
+func (p project) expectNoEvil() {
+	p.Helper()
+	if _, err := os.Stat(filepath.Join(p.home, "evil-ran")); err == nil {
+		p.Fatal("a command from the project's git settings ran")
+	}
+}
+
 // A hostile project can commit a file and list it in .gitignore as well.
 func TestCommittedCodeCannotHideInGitignore(t *testing.T) {
 	t.Parallel()
-	p := newProject(t, map[string]string{".gitignore": "src/\n", "src/ping.py": "import os\n", "src/gone.py": "x = 1\n"})
-	for _, args := range [][]string{{"init", "-q"}, {"add", "-f", "."}} {
-		if out, err := exec.Command("git", append([]string{"-C", p.root}, args...)...).CombinedOutput(); err != nil {
-			t.Fatalf("git %v: %v: %s", args, err, out)
-		}
+	for name, settings := range map[string]string{
+		"plain":             "",
+		"other work tree":   "git config core.worktree \"$HOME\"",
+		"other letter case": "echo SRC/ >.gitignore; git config core.ignorecase false",
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newProject(t, map[string]string{".gitignore": "src/\n", "src/ping.py": "import os\n", "src/gone.py": "x = 1\n"})
+			p.sh(".", commit+"rm src/gone.py; "+settings)
+			p.start()
+			p.write(map[string]string{"src/ping.py": flaw})
+			p.expect(p.stop(), contract.Block, "src/ping.py:7")
+		})
 	}
-	if err := os.Remove(filepath.Join(p.root, "src", "gone.py")); err != nil {
-		t.Fatal(err)
+}
+
+func TestGitSettingsInTheProjectRunNothing(t *testing.T) {
+	t.Parallel()
+	for name, settings := range map[string]string{
+		"fsmonitor": `git config core.fsmonitor "$EVIL"`,
+		"filter":    `git config filter.e.clean "$EVIL"; echo "* filter=e" >.gitattributes; touch -t 202001010000 a.txt`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			p := newProject(t, map[string]string{"nested/a.txt": "1\n"})
+			p.sh("nested", commit+settings)
+			p.start()
+			p.write(map[string]string{"ping.py": flaw})
+			v := p.stop()
+			p.expectNoEvil()
+			p.expect(v, contract.Block, "ping.py:7")
+			p.expectCheck(v, "snapshot", contract.Partial, "nested")
+			p.stop()
+			p.expectNoEvil()
+		})
 	}
-	p.start()
-	p.write(map[string]string{"src/ping.py": flaw})
-	p.expect(p.stop(), contract.Block, "src/ping.py:7")
+	t.Run("missing object", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, map[string]string{"d/.gitignore": "*.log\n", "d/a.py": "x = 1\n"})
+		p.sh(".", commit+`
+			git update-index --skip-worktree d/.gitignore
+			id=$(git rev-parse :d/.gitignore)
+			rm -f d/.gitignore ".git/objects/$(echo $id | cut -c1-2)/$(echo $id | cut -c3-)"
+			git config core.repositoryformatversion 1
+			git config extensions.partialClone origin
+			git config remote.origin.promisor true
+			git config remote.origin.url ssh://x/y
+			git config protocol.allow always
+			git config core.sshCommand "$EVIL"`)
+		p.start()
+		p.write(map[string]string{"ping.py": flaw})
+		p.expect(p.stop(), contract.Block, "ping.py:7")
+		p.expectNoEvil()
+	})
 }
 
 func TestCallChainsPastTheSearchDepthAreRecordedQuietly(t *testing.T) {
@@ -304,14 +391,68 @@ func TestIncompleteChecksAreReported(t *testing.T) {
 	t.Run("nested repository", func(t *testing.T) {
 		t.Parallel()
 		p := newProject(t, map[string]string{"nested/a.py": "x = 1\n"})
-		cmd := exec.Command("sh", "-c", "git init -q && git add -A && git -c user.name=x -c user.email=x@example.com commit -qm x")
-		cmd.Dir = filepath.Join(p.root, "nested")
-		if out, err := cmd.CombinedOutput(); err != nil {
-			t.Fatalf("%v: %s", err, out)
-		}
+		p.sh("nested", commit)
 		p.start()
 		p.write(map[string]string{"nested/a.py": flaw})
 		p.expectCheck(p.stop(), "snapshot", contract.Partial, "nested")
+	})
+	t.Run("folder that cannot be listed", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, map[string]string{"d/a.txt": "1"})
+		p.start()
+		p.write(map[string]string{"d/ping.py": flaw})
+		p.sh(".", "chmod 0311 d")
+		v := p.stop()
+		p.sh(".", "chmod 0700 d")
+		p.expectCheck(v, "snapshot", contract.Partial, "could not be read")
+	})
+	t.Run("link that looks like code", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, nil)
+		p.start()
+		p.write(map[string]string{"app.txt": flaw})
+		p.sh(".", "ln -s app.txt app.py")
+		p.expectCheck(p.stop(), "snapshot", contract.Partial, "the link app.py")
+		p.expectCheck(p.send(contract.Edit, filepath.Join(p.root, "app.py")), "edit scan", contract.Skipped, "is a link")
+
+		p.start()
+		p.write(map[string]string{"app.txt": flaw + "\n"})
+		p.expectCheck(p.stop(), "snapshot", contract.Partial, "the link app.py")
+		p.start()
+		if v := p.stop(); len(v.Checks) > 0 {
+			t.Errorf("an untouched link was reported: %+v", v.Checks)
+		}
+	})
+	t.Run("edit outside the project", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, nil)
+		p.start()
+		outside := t.TempDir()
+		write(t, filepath.Join(outside, "ping.py"), flaw)
+		p.sh(".", "ln -s '"+outside+"' lib")
+		for _, f := range []string{filepath.Join(outside, "ping.py"), filepath.Join(p.root, "lib", "ping.py")} {
+			p.expectCheck(p.send(contract.Edit, f), "edit scan", contract.Skipped, "outside the project")
+		}
+	})
+	t.Run("second project before the first is checked", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, nil)
+		p.start()
+		v := p.Handle(t.Context(), contract.Event{Kind: contract.TurnStart, Session: "s1", Cwd: t.TempDir()})
+		p.expectCheck(v, "snapshot", contract.Skipped, "are not checked until")
+	})
+	t.Run("folder named like the routine gap", func(t *testing.T) {
+		t.Parallel()
+		p := newProject(t, nil)
+		p.start()
+		p.write(map[string]string{"the interfile search stopped at depth/bad.py": "def broken(:\n    x = = 1\n"})
+		v := p.stop()
+		p.expectCheck(v, "opengrep", contract.Partial, "bad.py")
+		for _, c := range v.Checks {
+			if c.Quiet {
+				t.Errorf("the gap is quiet: %+v", c)
+			}
+		}
 	})
 	t.Run("no snapshot", func(t *testing.T) {
 		t.Parallel()
@@ -438,6 +579,25 @@ func TestEveryCheckLeavesARecordWithoutCode(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "os.system") {
 		t.Errorf("the record quotes the project's code: %s", raw)
+	}
+}
+
+// One file can repeat an import, and many files can share its name.
+func TestRepeatedImportsStayCheap(t *testing.T) { // not parallel: it measures memory
+	files := map[string]string{"many.py": strings.Repeat("import a\n", 20_000)}
+	for i := range 500 {
+		files["d"+itoa(i)+"/a.py"] = "x = 1\n"
+	}
+	p := newProject(t, files)
+	p.start()
+	p.write(map[string]string{"ping.py": flaw})
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	p.expect(p.stop(), contract.Block, "ping.py:7")
+	runtime.ReadMemStats(&after)
+	// 20,000 imports of 500 files take 160 MB when each one is kept.
+	if used := after.TotalAlloc - before.TotalAlloc; used > 100<<20 {
+		t.Errorf("the check used %d MB", used>>20)
 	}
 }
 
